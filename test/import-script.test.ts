@@ -23,7 +23,7 @@ function run(args: string[], env: Record<string, string> = {}) {
   const result = spawnSync(
     process.execPath,
     ["--import", join(root, "test/helpers/fetch-stub.mjs"), join(root, "tools/import-ynab.mjs"), "--api", "https://penny.example.test", "--penny-token", PENNY, "--month", "2026-12", ...args],
-    { env: { PATH: process.env.PATH ?? "", YNAB_TOKEN: YNAB, STUB_CAPTURE_FILE: capture, ...env }, encoding: "utf8" },
+    { env: { PATH: process.env.PATH ?? "", YNAB_TOKEN: YNAB, STUB_CAPTURE_FILE: capture, ...env } as unknown as NodeJS.ProcessEnv, encoding: "utf8" },
   );
   let requests: { host: string; path: string; headers: Record<string, string> }[] = [];
   try {
