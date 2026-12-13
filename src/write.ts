@@ -179,7 +179,7 @@ export async function updateAccount(
   await runBatch(db, [
     stmt(
       db,
-      `UPDATE accounts SET name = ?, label = ?, owner_name = ?, kind = ?, simplefin_id = ?, source = ?, hidden = ? WHERE id = ?`,
+      `UPDATE accounts SET name = ?, label = ?, owner_name = ?, kind = ?, simplefin_id = ?, source = ?, hidden = ?, needs_review = 0 WHERE id = ?`,
       input.name.trim(),
       input.label.trim(),
       input.ownerName.trim(),
@@ -255,8 +255,20 @@ export async function linkAccounts(db: D1Database, actor: string, feedAccountId:
       feedAccountId,
       targetId,
     ),
-    stmt(db, "UPDATE accounts SET hidden = 1, source = 'manual' WHERE id = ?", feedAccountId),
+    stmt(db, "UPDATE accounts SET hidden = 1, source = 'manual', needs_review = 0 WHERE id = ?", feedAccountId),
     auditStmt(db, actor, "link", "account", targetId, { feedAccountId }, { simplefin: true }),
+  ]);
+  return { ok: true };
+}
+
+/** Answers Review's "New bank account: put it on budget?" The account is shown either way. */
+export async function decideNewAccount(db: D1Database, actor: string, id: string, kind: string): Promise<Op> {
+  if (kind !== "on_budget" && kind !== "tracking") return { ok: false, error: "bad_kind" };
+  const account = await first<{ id: string }>(db, "SELECT id FROM accounts WHERE id = ? AND needs_review = 1", id);
+  if (!account) return { ok: false, error: "not_found" };
+  await runBatch(db, [
+    stmt(db, "UPDATE accounts SET kind = ?, hidden = 0, needs_review = 0 WHERE id = ?", kind, id),
+    auditStmt(db, actor, "decide_new_account", "account", id, null, { kind }),
   ]);
   return { ok: true };
 }

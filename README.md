@@ -22,7 +22,7 @@ The screenshots below use the fake budget in `tools/seed-demo.sql`.
 - Install Penny on an iPhone home screen and turn on Web Push. Email covers the same alerts.
 - Call a JSON API with a token, so an assistant can read and write.
 
-v1 leaves out splits, reports, reconciliation, goals, multi-budget, and YNAB-style credit-card payment categories. A credit card is an ordinary account: spending it reduces Ready to Assign until you categorize the charge.
+v1 leaves out splits, reports, reconciliation, goals, multi-budget, and YNAB-style credit-card payment categories. A credit card is an ordinary account: once it is on budget, spending on it reduces Ready to Assign until you categorize the charge. For a bank-linked account, Penny uses the bank's available balance only when it is at most the balance, as on a checking account with holds. Many card feeds report available credit there instead, so for a card Penny uses the balance owed.
 
 ## Money
 
@@ -118,7 +118,7 @@ The Worker has five cron triggers, which is the Workers Free plan limit.
 
 Connect your banks in SimpleFIN and exchange the setup token for an access URL. Put that URL in `SIMPLEFIN_ACCESS_URL`, then deploy again or update the secret and use **Refresh now** on Settings.
 
-Penny links a feed account when the SimpleFIN id is already saved, or when exactly one account name matches. Otherwise it creates an on-budget account. If that duplicates an account you imported, open the new account and move the feed onto the imported one.
+Penny links a feed account when the SimpleFIN id is already saved, or when exactly one account name matches. Otherwise it creates a hidden tracking account, so a card, loan or brokerage feed cannot change Ready to Assign, and Review asks **New bank account: put it on budget?** Choose **Put it on budget** or **Keep it as tracking**. If it duplicates an account you imported, open the new account from Review or Accounts and move the feed onto the imported one.
 
 ### 7. iPhone home screen and push
 
@@ -167,6 +167,7 @@ All routes are under `/api`. Responses are JSON. Writes expect `application/json
 | GET | `/api/review` | Items waiting on you. |
 | POST | `/api/review/match` | `{ manual_id, simplefin_id }` |
 | POST | `/api/review/keep-both` | Same body. Remembered so it will not auto-match. |
+| POST | `/api/review/new-account` | `{ account_id, kind }`, where `kind` is `on_budget` or `tracking`. Answers Review's question about a new feed account. |
 | POST | `/api/review/dismiss` | `{ kind, target_id }` |
 | GET | `/api/alerts` | Recent alerts. |
 | POST | `/api/alerts/:id/resolve` | Mark one done. |

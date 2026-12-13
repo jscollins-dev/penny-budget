@@ -148,6 +148,7 @@ describe("transfers and working balances", () => {
       workingBalanceCents({
         source: "simplefin",
         availableCents: 20_000,
+        balanceCents: 21_000,
         ledgerCents: 99_999,
         pendingManualCents: -1_500,
       }),
@@ -156,9 +157,31 @@ describe("transfers and working balances", () => {
       workingBalanceCents({
         source: "manual",
         availableCents: null,
+        balanceCents: 0,
         ledgerCents: 4_000,
         pendingManualCents: 0,
       }),
     ).toBe(4_000);
+  });
+
+  it("ignores a card feed's available credit and uses the balance owed", () => {
+    expect(
+      workingBalanceCents({
+        source: "simplefin",
+        availableCents: 450_000,
+        balanceCents: -50_000,
+        ledgerCents: 0,
+        pendingManualCents: -1_000,
+      }),
+    ).toBe(-51_000);
+    expect(
+      workingBalanceCents({
+        source: "simplefin",
+        availableCents: 80_000,
+        balanceCents: 80_000,
+        ledgerCents: 0,
+        pendingManualCents: 0,
+      }),
+    ).toBe(80_000);
   });
 });

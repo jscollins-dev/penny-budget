@@ -215,7 +215,7 @@ export function planTransfers(input: {
 }
 
 /**
- * Feed accounts use the bank's available balance. Pending manual entries the
+ * Feed accounts use the bank's balance (see workingBalanceCents). Pending manual entries the
  * bank has not shown are added. A manual entry that matches a bank or staged
  * row is not added again, unless Review said to keep both.
  */
@@ -242,14 +242,23 @@ export function uncoveredManualCents(
   return sum;
 }
 
+/**
+ * A feed account's working balance. SimpleFIN's available-balance is whatever the bank reports.
+ * On a checking account it is the balance less holds, so it is at most the balance and is the
+ * better number. On many credit cards it is the available credit, a large positive number, so
+ * it is used only when it is at most the balance. Otherwise the bank's balance is used.
+ * Before the first pull (no available-balance yet) the ledger is used, as for manual accounts.
+ */
 export function workingBalanceCents(input: {
   source: "simplefin" | "manual";
   availableCents: number | null;
+  balanceCents: number;
   ledgerCents: number;
   pendingManualCents: number;
 }): number {
   if (input.source === "simplefin" && input.availableCents !== null) {
-    return input.availableCents + input.pendingManualCents;
+    const base = input.availableCents <= input.balanceCents ? input.availableCents : input.balanceCents;
+    return base + input.pendingManualCents;
   }
   return input.ledgerCents;
 }

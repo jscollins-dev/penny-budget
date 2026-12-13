@@ -3,6 +3,7 @@ import { categoryAvailable, coverSuggestions, isEditableMonth, readyToAssign, ty
 import { planTransfers, staleManualIds, uncoveredManualCents, workingBalanceCents, type LedgerTx } from "./domain/sync";
 import { projectBalance, shortfallCents, windowLowest, type ForecastEvent } from "./domain/forecast";
 import { shortfallKind } from "./domain/alerts";
+import { formatMoney } from "./domain/cents";
 import { all, first } from "./db";
 import { loadSettings, type Settings } from "./settings";
 
@@ -19,6 +20,7 @@ export interface AccountRow {
   balance_at: string | null;
   last_sync_at: string | null;
   hidden: number;
+  needs_review: number;
 }
 
 interface TxRow {
@@ -84,6 +86,7 @@ export async function balances(db: D1Database, settings: Settings): Promise<Bala
       workingBalanceCents({
         source: account.source,
         availableCents: account.available_cents,
+        balanceCents: account.balance_cents,
         ledgerCents: ledger.get(account.id) ?? 0,
         pendingManualCents: extra,
       }),
@@ -227,7 +230,7 @@ export async function computeBudget(db: D1Database, month: string, today: string
 }
 
 export interface ReviewItem {
-  kind: "uncategorized" | "match" | "stale" | "transfer" | "dropped" | "sync";
+  kind: "new_account" | "uncategorized" | "match" | "stale" | "transfer" | "dropped" | "sync";
   title: string;
   detail: string;
   amountCents: number | null;
@@ -260,6 +263,21 @@ export async function reviewItems(db: D1Database, today: string): Promise<Review
   }
   const dismissedKey = new Set(dismissed.map((row) => `${row.kind}|${row.target_id}`));
   const items: ReviewItem[] = [];
+
+  for (const account of accounts) {
+    if (account.needs_review !== 1) continue;
+    items.push({
+      kind: "new_account",
+      title: "New bank account: put it on budget?",
+      detail: `${account.name} · bank balance ${formatMoney(account.balance_cents)} · Penny is tracking it off budget and hidden until you choose. If it is an account you already have, open it from Accounts and link the feed instead.`,
+      amountCents: account.balance_cents,
+      targetId: account.id,
+      forms: [
+        { action: "/review/account", label: "Put it on budget", fields: { account_id: account.id, kind: "on_budget" } },
+        { action: "/review/account", label: "Keep it as tracking", fields: { account_id: account.id, kind: "tracking" } },
+      ],
+    });
+  }
 
   for (const tx of txs) {
     if (tx.category_id || linked.has(tx.id)) continue;

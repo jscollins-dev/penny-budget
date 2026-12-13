@@ -413,13 +413,15 @@ async function planFeedAccount(db: D1Database, account: SfAccount, claimed: Set<
     );
     return named[0].id;
   }
+  // A feed account Penny has not seen could be a card, a loan or a brokerage account.
+  // It starts as hidden tracking, so it cannot move Ready to Assign, and Review asks about it.
   const id = nid();
   claimed.add(id);
   statements.push(
     stmt(
       db,
-      `INSERT INTO accounts (id, name, label, owner_name, kind, source, simplefin_id, balance_cents, available_cents, balance_at, last_sync_at, hidden, created_at)
-       VALUES (?, ?, ?, '', 'on_budget', 'simplefin', ?, ?, ?, ?, ?, 0, ?)`,
+      `INSERT INTO accounts (id, name, label, owner_name, kind, source, simplefin_id, balance_cents, available_cents, balance_at, last_sync_at, hidden, needs_review, created_at)
+       VALUES (?, ?, ?, '', 'tracking', 'simplefin', ?, ?, ?, ?, ?, 1, 1, ?)`,
       id,
       account.name ?? "Account",
       (account.name ?? "Account").slice(0, 40),

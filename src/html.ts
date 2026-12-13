@@ -414,6 +414,7 @@ export const ERROR_TEXT: Record<string, string> = {
   read_only: "This token can read but not change anything.",
   bad_amount: "Enter an amount like 12.34.",
   bad_import: "That import file is not in the expected shape.",
+  bad_kind: "Choose on budget or tracking.",
   month_locked: "Only this month and next month can be edited.",
   same_category: "Choose two different categories.",
   not_enough: "That category does not have enough available to move.",

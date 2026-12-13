@@ -15,6 +15,7 @@ import {
   createGroup,
   createTransaction,
   createTransfer,
+  decideNewAccount,
   deleteManual,
   deleteSubscription,
   dismissReview,
@@ -303,6 +304,13 @@ async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Pro
     const result = await keepBoth(env.DB, actor.id, form.get("manual_id") ?? "", form.get("simplefin_id") ?? "");
     return redirect(result.ok ? "/review" : `/review?error=${result.error}`);
   }
+  if (request.method === "POST" && path === "/review/account") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const form = await fields(request);
+    const result = await decideNewAccount(env.DB, actor.id, form.get("account_id") ?? "", form.get("kind") ?? "");
+    return redirect(result.ok ? "/review" : `/review?error=${result.error}`);
+  }
   if (request.method === "POST" && path === "/review/link") {
     const denied = mustWrite(actor);
     if (denied) return denied;
@@ -583,6 +591,13 @@ async function api(request: Request, env: AppEnv, actor: Actor, url: URL): Promi
     if (denied) return denied;
     const body = await readJson<{ manual_id?: string; simplefin_id?: string }>(request);
     const result = await keepBoth(env.DB, actor.id, body.manual_id ?? "", body.simplefin_id ?? "");
+    return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
+  }
+  if (request.method === "POST" && path === "/api/review/new-account") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const body = await readJson<{ account_id?: string; kind?: string }>(request);
+    const result = await decideNewAccount(env.DB, actor.id, body.account_id ?? "", body.kind ?? "");
     return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
   }
   if (request.method === "POST" && path === "/api/review/dismiss") {
