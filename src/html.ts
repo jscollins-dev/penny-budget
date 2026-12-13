@@ -447,7 +447,7 @@ export const ERROR_TEXT: Record<string, string> = {
   backoff: "SimpleFIN asked Penny to wait before the next pull.",
   busy: "A bank pull is already running. Try again in a few minutes.",
   bad_subscription: "That push subscription was not valid.",
-  bad_date: "Enter a date.",
+  bad_date: "Enter a real date (YYYY-MM-DD) or month (YYYY-MM).",
   bad_settings: "Check those settings and try again.",
   unauthorized: "Sign in required.",
   network: "The bank pull did not connect.",

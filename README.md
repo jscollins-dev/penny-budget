@@ -68,7 +68,7 @@ npm run db:migrate
 
 That applies `migrations/` to the remote D1 database. Wrangler records which files have run, so apply them only with this command, not by hand.
 
-Upgrading an existing Penny: take a D1 Time Travel bookmark or an export first. `0006_integrity.sql` adds foreign keys, one link per transfer line, and indexes. If an existing row breaks one of those rules (a second link for an already linked line, or a row that points at a deleted line, category or bill), the migration copies that row into `audit_log` with actor `migration` and removes it, so the upgrade cannot fail on it. The app cannot create such rows, so normally nothing is removed. Check with `SELECT * FROM audit_log WHERE actor = 'migration'`. `0007_occurrence_nominal_dates.sql` stores bill occurrences by due date instead of planned date. Rows from before it are given their due date by the next forecast rebuild (the hourly cron, or saving a bill or a setting), which also merges the extra copies an "about" bill could pile up, keeping a paid or skipped copy.
+Upgrading an existing Penny: take a D1 Time Travel bookmark or an export first. `0006_integrity.sql` adds foreign keys, one link per transfer line, and indexes. If an existing row breaks one of those rules (a second link for an already linked line, or a row that points at a deleted line, category or bill), the migration copies that row into `audit_log` with actor `migration` and removes it, so the upgrade cannot fail on it. The app cannot create such rows, so normally nothing is removed. Check with `SELECT * FROM audit_log WHERE actor = 'migration'`. `0007_occurrence_nominal_dates.sql` stores bill occurrences by due date instead of planned date. Rows from before it are given their due date by the next forecast rebuild (the hourly cron, or saving a bill or a setting), which also merges the extra copies an "about" bill could pile up, keeping a paid or skipped copy. `0008_date_checks.sql` adds triggers that refuse an impossible date or month on new and changed rows; rows already stored are left as they are.
 
 ### 2. Email
 
@@ -155,12 +155,12 @@ There is no AI in the app. The API is there so a tool you run can read and write
 
 ## API
 
-All routes are under `/api`. Responses are JSON. A `POST`, `PUT` or `PATCH` must send `content-type: application/json`, or it gets 415 `bad_content_type`, even when it has no body (such as `POST /api/sync`). `DELETE` needs no body. A body that is not valid JSON, or is JSON `null` or a bare value, returns 400 `bad_json`. A body over 2 MB returns 413 `body_too_large`; a declared `content-length` over the limit is refused before the body is read. A call with `Authorization: Bearer penny_...` needs no `Origin` header; a call without one must come from Penny's own origin (see Cloudflare Access above). Every `*_cents` field must be a JSON integer within ±100,000,000,000. A fraction, a string or a missing amount returns 400 `bad_amount`. The database also refuses non-integer amounts.
+All routes are under `/api`. Responses are JSON. A `POST`, `PUT` or `PATCH` must send `content-type: application/json`, or it gets 415 `bad_content_type`, even when it has no body (such as `POST /api/sync`). `DELETE` needs no body. A body that is not valid JSON, or is JSON `null` or a bare value, returns 400 `bad_json`. A body over 2 MB returns 413 `body_too_large`; a declared `content-length` over the limit is refused before the body is read. A call with `Authorization: Bearer penny_...` needs no `Origin` header; a call without one must come from Penny's own origin (see Cloudflare Access above). Every `*_cents` field must be a JSON integer within ±100,000,000,000. A fraction, a string or a missing amount returns 400 `bad_amount`. The database also refuses non-integer amounts. Dates are `YYYY-MM-DD` and months `YYYY-MM`, and they must be real: `2026-13-45`, `2026-02-30` or month `2026-13` returns 400 `bad_date` (for a bill, `bad_bill`; for an assignment or move, `month_locked`). The database refuses them too.
 
 | Method | Path | |
 | --- | --- | --- |
 | GET | `/api/health` | Liveness. |
-| GET | `/api/budget?month=YYYY-MM` | Ready to Assign, categories, activity, available. `readyToAssignCents` is `null` unless the month is this month or next. |
+| GET | `/api/budget?month=YYYY-MM` | Ready to Assign, categories, activity, available. `readyToAssignCents` is `null` unless the month is this month or next. A month that is not real returns 400 `bad_date`. |
 | POST | `/api/budget/assign` | `{ category_id, month, assigned_cents }` |
 | POST | `/api/budget/move` | `{ from_category_id, to_category_id, month, amount_cents }` |
 | GET | `/api/accounts` | Balances. |
@@ -197,7 +197,7 @@ All routes are under `/api`. Responses are JSON. A `POST`, `PUT` or `PATCH` must
 | POST | `/api/tokens` | `{ name, role }` returns `{ token }` once. |
 | DELETE | `/api/tokens/:id` | Remove a token. |
 | GET | `/api/export` | JSON backup. Write role. Token hashes are omitted. |
-| GET | `/api/parity?month=YYYY-MM` | Figures the import script compares. |
+| GET | `/api/parity?month=YYYY-MM` | Figures the import script compares. A month that is not real returns 400 `bad_date`. |
 | POST | `/api/import/ynab` | One-time import. 409 if categories already exist. |
 | POST | `/api/import/ynab/assignments` | Update one month's assignments. |
 | GET | `/api/audit` | Recent actions, without before/after snapshots. |
@@ -238,7 +238,7 @@ npm test
 npm run typecheck
 ```
 
-Tests cover Ready to Assign, rollover, overspending, transfers, matching, the SimpleFIN cap, the forecast, and the shortfall rounding as pure functions. Most of the rest run the real Worker code against the real `migrations/` on an in-memory SQLite stand-in for D1 (`test/helpers/d1.mjs`, built on `node:sqlite`, Node 22.5 or later, no Cloudflare login). They cover the write functions and that each one is all-or-nothing, deleting a transfer side the bank has matched (refused), a SimpleFIN pull, `rebuildForecast`, late bills, "about" bills across their flex window and through payment (with a faked clock), late income (never counted), bills whose charge is pending at the bank, and paid-bill matching, the scheduled handler running twice at once, the sync lease and the strict cap, the migrations applied over older data, foreign keys and unique transfer links, the Access JWT check (algorithm, audience, issuer, expiry, key id, signature) and `REQUIRE_ACCESS`, the Origin and content-type checks, a read token on every write route, GET routes not writing, HTML escaping of hostile payees and names, input validation (amounts, settings, bills, JSON bodies, body size), and the YNAB import script with a stubbed `fetch`. `npm run typecheck` regenerates Worker types, then runs `tsc`. CI runs the tests, the typecheck, and `tools/secret-scan.sh`.
+Tests cover Ready to Assign, rollover, overspending, transfers, matching, the SimpleFIN cap, the forecast, and the shortfall rounding as pure functions. Most of the rest run the real Worker code against the real `migrations/` on an in-memory SQLite stand-in for D1 (`test/helpers/d1.mjs`, built on `node:sqlite`, Node 22.5 or later, no Cloudflare login). They cover the write functions and that each one is all-or-nothing, deleting a transfer side the bank has matched (refused), a SimpleFIN pull, `rebuildForecast`, late bills, "about" bills across their flex window and through payment (with a faked clock), late income (never counted), bills whose charge is pending at the bank, and paid-bill matching, the scheduled handler running twice at once, the sync lease and the strict cap, the migrations applied over older data, foreign keys and unique transfer links, the Access JWT check (algorithm, audience, issuer, expiry, key id, signature) and `REQUIRE_ACCESS`, the Origin and content-type checks, a read token on every write route, GET routes not writing, HTML escaping of hostile payees and names, input validation (amounts, real calendar dates and months, settings, bills, JSON bodies, body size), and the YNAB import script with a stubbed `fetch`. `npm run typecheck` regenerates Worker types, then runs `tsc`. CI runs the tests, the typecheck, and `tools/secret-scan.sh`.
 
 ## License
 

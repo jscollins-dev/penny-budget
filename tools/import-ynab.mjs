@@ -31,6 +31,10 @@ if (!process.env.YNAB_TOKEN || !api || !pennyToken) {
   console.error("Behind Cloudflare Access: CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET (or --access-client-id, --access-client-secret)");
   process.exit(1);
 }
+if (monthFlag && !/^\d{4}-(0[1-9]|1[0-2])$/.test(monthFlag)) {
+  console.error("--month must be a real month, YYYY-MM (01 to 12).");
+  process.exit(1);
+}
 if (Boolean(accessClientId) !== Boolean(accessClientSecret)) {
   console.error("Give both the Access client id and the Access client secret, or neither.");
   process.exit(1);

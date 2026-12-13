@@ -1,5 +1,6 @@
 import { authenticate, bearerToken, issueToken, type Actor } from "./auth";
 import { parseMoney, requireCents } from "./domain/cents";
+import { isCalendarMonth } from "./domain/dates";
 import { all, exec, first } from "./db";
 import type { AppEnv } from "./env";
 import { ERROR_TEXT, accountPage, accountsPage, billsPage, budgetPage, reviewPage, settingsPage, moneyInputValue } from "./html";
@@ -122,7 +123,7 @@ async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Pro
 
   if (request.method === "GET" && path === "/") {
     const month = url.searchParams.get("month") || today.slice(0, 7);
-    if (!/^\d{4}-\d{2}$/.test(month)) return redirect("/?error=bad_date");
+    if (!isCalendarMonth(month)) return redirect("/?error=bad_date");
     const budget = await computeBudget(env.DB, month, today);
     const waiting = (await reviewItems(env.DB, today)).length > 0;
     return html(budgetPage({
@@ -474,10 +475,12 @@ async function api(request: Request, env: AppEnv, actor: Actor, url: URL): Promi
   if (request.method === "GET" && path === "/api/health") return json({ ok: true });
   if (request.method === "GET" && path === "/api/budget") {
     const month = url.searchParams.get("month") || today.slice(0, 7);
+    if (!isCalendarMonth(month)) return json({ error: "bad_date" }, 400);
     return json(await computeBudget(env.DB, month, today));
   }
   if (request.method === "GET" && path === "/api/parity") {
     const month = url.searchParams.get("month") || today.slice(0, 7);
+    if (!isCalendarMonth(month)) return json({ error: "bad_date" }, 400);
     const budget = await computeBudget(env.DB, month, today);
     const info = await balances(env.DB, settings);
     return json({

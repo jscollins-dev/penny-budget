@@ -1,5 +1,6 @@
 import { all, first, nid, nowIso, runBatch, stmt } from "./db";
 import { requireCents } from "./domain/cents";
+import { isCalendarDate, isCalendarMonth } from "./domain/dates";
 import { isEditableMonth } from "./domain/money";
 import { computeBudget } from "./read";
 import { loadSettings } from "./settings";
@@ -34,12 +35,14 @@ function auditStmt(
   );
 }
 
-function monthOk(month: string): boolean {
-  return /^\d{4}-\d{2}$/.test(month);
+/** A real month (YYYY-MM, 01-12). Shape alone is not enough: month 2026-13 would never be visited by the budget math. */
+function monthOk(month: unknown): month is string {
+  return isCalendarMonth(month);
 }
 
-function dateOk(date: string): boolean {
-  return /^\d{4}-\d{2}-\d{2}$/.test(date);
+/** A real calendar date (YYYY-MM-DD). 2026-13-45 is refused: its spending would fall out of every category. */
+function dateOk(date: unknown): date is string {
+  return isCalendarDate(date);
 }
 
 function assignStmt(db: D1Database, categoryId: string, month: string, assignedCents: number): D1PreparedStatement {
@@ -278,7 +281,8 @@ export async function createTransaction(
   actor: string,
   input: { accountId: string; date: string; amountCents: number; payee: string; memo: string; categoryId: string | null },
 ): Promise<Op> {
-  if (!dateOk(input.date) || !requireCents(input.amountCents) || input.amountCents === 0) return { ok: false, error: "bad_amount" };
+  if (!dateOk(input.date)) return { ok: false, error: "bad_date" };
+  if (!requireCents(input.amountCents) || input.amountCents === 0) return { ok: false, error: "bad_amount" };
   const account = await first<{ source: string }>(db, "SELECT source FROM accounts WHERE id = ?", input.accountId);
   if (!account) return { ok: false, error: "not_found" };
   if (input.categoryId) {
@@ -451,7 +455,8 @@ export async function createTransfer(
   actor: string,
   input: { fromId: string; toId: string; amountCents: number; date: string; payee: string; categoryId: string | null },
 ): Promise<Op> {
-  if (input.fromId === input.toId || !requireCents(input.amountCents) || input.amountCents <= 0 || !dateOk(input.date)) {
+  if (!dateOk(input.date)) return { ok: false, error: "bad_date" };
+  if (input.fromId === input.toId || !requireCents(input.amountCents) || input.amountCents <= 0) {
     return { ok: false, error: "bad_amount" };
   }
   const from = await first<{ kind: string; source: string }>(db, "SELECT kind, source FROM accounts WHERE id = ?", input.fromId);
