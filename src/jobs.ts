@@ -41,6 +41,8 @@ interface SfAccount {
 export async function runScheduled(controller: ScheduledController, env: AppEnv): Promise<void> {
   const settings = await loadSettings(env.DB);
   if (!settings.syncEnabled) {
+    // No pulls and no alerts, but the Bills page still rolls forward. Pages never rebuild it themselves.
+    await rebuildForecast(env.DB);
     log("schedule_skipped", { reason: "killed" });
     return;
   }
@@ -58,6 +60,7 @@ export async function runScheduled(controller: ScheduledController, env: AppEnv)
       syncError = error;
     }
   } else {
+    await rebuildForecast(env.DB);
     log("schedule_skipped", { reason: "quiet_hour" });
   }
   await runTimedAlerts(env, settings, zone, scheduled);

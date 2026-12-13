@@ -303,7 +303,6 @@ async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Pro
     return redirect(`/accounts/${fromId}${result.ok ? "" : `?error=${result.error}`}`);
   }
   if (request.method === "GET" && path === "/bills") {
-    await rebuildForecast(env.DB);
     const days = Number(url.searchParams.get("days") || settings.displayDays);
     const showDays = days === 45 ? 45 : settings.displayDays;
     const views = await projections(env.DB, today, showDays);
@@ -401,12 +400,14 @@ async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Pro
       timezone: (form.get("timezone") ?? "").trim() || "America/Chicago",
       sync_enabled: form.get("sync_enabled") === "on",
     });
+    if (saved.ok) await rebuildForecast(env.DB);
     return redirect(saved.ok ? "/settings" : "/settings?error=bad_settings");
   }
   if (request.method === "POST" && path === "/sync") {
     const denied = mustWrite(actor);
     if (denied) return denied;
     const result = await runSimpleFinSync(env, "manual");
+    if (result.ok) await rebuildForecast(env.DB);
     return redirect(`/settings${result.ok ? "" : `?error=${result.error ?? "network"}`}`);
   }
   if (request.method === "POST" && path === "/tokens") {
@@ -653,7 +654,6 @@ async function api(request: Request, env: AppEnv, actor: Actor, url: URL): Promi
     return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
   }
   if (request.method === "GET" && path === "/api/forecast") {
-    await rebuildForecast(env.DB);
     return json(await projections(env.DB, today, settings.forecastDays));
   }
   if (request.method === "GET" && path === "/api/review") return json(await reviewItems(env.DB, today));
@@ -703,12 +703,14 @@ async function api(request: Request, env: AppEnv, actor: Actor, url: URL): Promi
     if (body === null || typeof body !== "object" || Array.isArray(body)) return json({ error: "bad_settings" }, 400);
     const saved = await saveSettings(env.DB, body as Record<string, unknown>);
     if (!saved.ok) return json({ error: saved.error, key: saved.key }, 400);
+    await rebuildForecast(env.DB);
     return json(await loadSettings(env.DB));
   }
   if (request.method === "POST" && path === "/api/sync") {
     const denied = mustWrite(actor);
     if (denied) return denied;
     const result = await runSimpleFinSync(env, "manual");
+    if (result.ok) await rebuildForecast(env.DB);
     return json(result, result.ok ? 200 : result.error === "busy" ? 409 : 429);
   }
   if (request.method === "GET" && path === "/api/sync/runs") {

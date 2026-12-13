@@ -119,6 +119,7 @@ npx wrangler deploy
 The Worker has one cron trigger, `17 * * * *`. Every hour at :17 the handler works out the local hour of that scheduled run in the Settings timezone (default America/Chicago). It uses the time the run was scheduled for, so a run that starts late still counts for its hour.
 
 - It pulls SimpleFIN, except in the quiet hour (default 2 AM), so a normal day makes 23 attempts. The rolling cap refuses a 24th.
+- It rebuilds the bill forecast every hour, even in the quiet hour or with sync off. Saving a bill, saving settings and **Refresh now** rebuild it too. Viewing a page or calling a GET route never writes to the database (apart from a token's last-used time).
 - When the local hour is the alert hour (default 16), it sends the afternoon alert. When it is the reminder hour (default 8), it sends the morning alert. Any timezone and any hour from 0 to 23 works, so alerts arrive at about 17 minutes past the hour you choose.
 - Each alert is recorded once per local hour, so a retried run, or the repeated hour when daylight saving ends, does not send it twice. If you pick an hour that daylight saving skips (such as 2 AM in spring), that day has no alert at that hour.
 
