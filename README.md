@@ -15,7 +15,7 @@ The screenshots below use the fake budget in `tools/seed-demo.sql`.
 ## What you can do
 
 - Budget the current month and the next one. Older months stay as they were.
-- Track on-budget and tracking accounts. SimpleFIN accounts and accounts you keep by hand.
+- Track on-budget and tracking accounts. SimpleFIN accounts and accounts you keep by hand. In an account you keep by hand, you can edit or delete any line you typed; each change goes in the audit log.
 - Enter a pending transaction, categorize it, and let a later bank line match it. A match can come from the bank's pending line or its posted line. Your entry is the line that stays, with its category, even when the bank posts the charge under a new id.
 - See a per-account forecast for the next 14 days, or 45.
 - Get a heads-up when an account would drop below its cushion.
@@ -166,7 +166,8 @@ All routes are under `/api`. Responses are JSON. A `POST`, `PUT` or `PATCH` must
 | GET | `/api/accounts/:id/transactions` | Recent lines. |
 | POST | `/api/transactions` | Add a manual line. |
 | POST | `/api/transactions/:id/category` | `{ category_id }` |
-| DELETE | `/api/transactions/:id` | Delete a pending manual line. |
+| PATCH | `/api/transactions/:id` | Correct a line you typed into a manual account: any of `{ date, amount_cents, payee, memo, category_id }`. Bank lines, opening balances and lines in feed accounts return 404. One side of a transfer cannot change its date or amount (400 `in_transfer`). Recorded in the audit log. |
+| DELETE | `/api/transactions/:id` | Delete a line you typed: a pending one in any account, or any one in a manual account. If it is one side of a transfer you typed, both sides are deleted. Recorded in the audit log. |
 | POST | `/api/transfers` | Record a transfer with `{ from_account_id, to_account_id, amount_cents, date, payee, category_id }`, or link two existing lines with `{ outflow_id, inflow_id, category_id }`. A link needs a negative outflow, an inflow of the same size in another account, and neither line already linked (400 `bad_pair`, `same_account` or `already_linked`). A link from an on-budget account to a tracking account keeps the outflow's category or takes `category_id`, and returns 400 `needs_category` without one. |
 | GET | `/api/bills` | Bills. |
 | POST | `/api/bills` | Create one. |

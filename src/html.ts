@@ -194,7 +194,18 @@ export function accountPage(input: {
           </select>
           <button class="ghost" type="submit">Save</button>
         </form>
-        ${tx.source === "manual" && tx.status === "pending" ? `<form method="post" action="/transactions/${esc(tx.id)}/delete"><button class="ghost" type="submit">Delete</button></form>` : ""}
+        ${tx.source === "manual" && (tx.status === "pending" || (tx.status === "posted" && input.account.source === "manual")) ? `<form method="post" action="/transactions/${esc(tx.id)}/delete"><button class="ghost" type="submit">Delete</button></form>` : ""}
+        ${tx.source === "manual" && input.account.source === "manual" && (tx.status === "pending" || tx.status === "posted") ? `<details><summary>Edit</summary>
+          <form method="post" action="/transactions/${esc(tx.id)}/edit" class="inline">
+            <label>Date <input type="date" name="date" value="${esc(tx.date)}" required></label>
+            <label>Amount <input name="amount" inputmode="decimal" value="${esc(moneyInput(Math.abs(tx.amountCents)))}" required></label>
+            <label>Direction <select name="direction"><option value="out" ${tx.amountCents < 0 ? "selected" : ""}>Out</option><option value="in" ${tx.amountCents > 0 ? "selected" : ""}>In</option></select></label>
+            <label>Payee <input name="payee" value="${esc(tx.payee)}"></label>
+            <label>Memo <input name="memo" value="${esc(tx.memo)}"></label>
+            <label>Category <select name="category_id"><option value="">None</option>${input.categories.map((cat) => `<option value="${esc(cat.id)}" ${cat.id === tx.categoryId ? "selected" : ""}>${esc(cat.name)}</option>`).join("")}</select></label>
+            <button type="submit">Save changes</button>
+          </form>
+        </details>` : ""}
       </td>
     </tr>`).join("");
   const body = `${notice(input.notice)}
@@ -425,6 +436,7 @@ export const ERROR_TEXT: Record<string, string> = {
   bad_pair: "Those two lines are not one outflow and its matching inflow.",
   same_account: "Choose two different accounts.",
   already_linked: "One of those lines is already part of a transfer.",
+  in_transfer: "This line is one side of a transfer. Delete the transfer and enter it again to change its date or amount.",
   already_imported: "Categories already exist. The YNAB import runs once.",
   cap: "The SimpleFIN daily request cap is reached.",
   killed: "Sync is turned off.",

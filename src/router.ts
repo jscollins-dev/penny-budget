@@ -31,7 +31,9 @@ import {
   setAssignment,
   skipOccurrence,
   updateAccount,
+  updateManual,
   type BillInput,
+  type ManualEdit,
 } from "./write";
 
 const STATIC = /^\/(app\.css|app\.js|sw\.js|manifest\.webmanifest|icons\/[a-z0-9.-]+)$/;
@@ -254,6 +256,25 @@ async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Pro
     const result = await categorize(env.DB, actor.id, id, form.get("category_id") || null);
     const back = form.get("next") === "review" ? "/review" : `/accounts/${tx?.account_id ?? ""}`;
     return redirect(`${back}${result.ok ? "" : "?error=not_found"}`);
+  }
+  const editPost = path.match(/^\/transactions\/([^/]+)\/edit$/);
+  if (request.method === "POST" && editPost) {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const form = await fields(request);
+    const id = decodeURIComponent(editPost[1]);
+    const tx = await first<{ account_id: string }>(env.DB, "SELECT account_id FROM transactions WHERE id = ?", id);
+    const back = `/accounts/${encodeURIComponent(tx?.account_id ?? "")}`;
+    const magnitude = parseMoney(form.get("amount") ?? "");
+    if (magnitude === null) return redirect(`${back}?error=bad_amount`);
+    const result = await updateManual(env.DB, actor.id, id, {
+      date: form.get("date") ?? "",
+      amountCents: form.get("direction") === "in" ? Math.abs(magnitude) : -Math.abs(magnitude),
+      payee: form.get("payee") ?? "",
+      memo: form.get("memo") ?? "",
+      categoryId: form.get("category_id") || null,
+    });
+    return redirect(`${back}${result.ok ? "" : `?error=${result.error}`}`);
   }
   const deletePost = path.match(/^\/transactions\/([^/]+)\/delete$/);
   if (request.method === "POST" && deletePost) {
@@ -559,6 +580,27 @@ async function api(request: Request, env: AppEnv, actor: Actor, url: URL): Promi
     const body = await readJson<{ category_id?: string | null }>(request);
     const result = await categorize(env.DB, actor.id, decodeURIComponent(txCategory[1]), body.category_id ?? null);
     return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
+  }
+  if (request.method === "PATCH" && txCategory) {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const body = await readJson<{ date?: unknown; amount_cents?: unknown; payee?: unknown; memo?: unknown; category_id?: unknown }>(request);
+    const edit: ManualEdit = {};
+    if (body.amount_cents !== undefined) {
+      if (!requireCents(body.amount_cents)) return json({ error: "bad_amount" }, 400);
+      edit.amountCents = body.amount_cents;
+    }
+    for (const key of ["date", "payee", "memo"] as const) {
+      if (body[key] === undefined) continue;
+      if (typeof body[key] !== "string") return json({ error: key === "date" ? "bad_date" : "bad_name" }, 400);
+      edit[key] = body[key] as string;
+    }
+    if (body.category_id !== undefined) {
+      if (body.category_id !== null && typeof body.category_id !== "string") return json({ error: "not_found" }, 400);
+      edit.categoryId = (body.category_id as string | null) || null;
+    }
+    const result = await updateManual(env.DB, actor.id, decodeURIComponent(txCategory[1]), edit);
+    return result.ok ? json({ ok: true }) : json({ error: result.error }, result.error === "not_found" ? 404 : 400);
   }
   if (request.method === "DELETE" && txCategory) {
     const denied = mustWrite(actor);

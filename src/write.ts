@@ -323,13 +323,121 @@ export async function categorize(db: D1Database, actor: string, id: string, cate
   return { ok: true };
 }
 
+interface ManualLine {
+  id: string;
+  account_id: string;
+  posted_on: string;
+  amount_cents: number;
+  payee: string;
+  memo: string;
+  category_id: string | null;
+  status: string;
+  source: string;
+  account_source: string;
+}
+
+async function manualLine(db: D1Database, id: string): Promise<ManualLine | null> {
+  return first<ManualLine>(
+    db,
+    `SELECT t.id, t.account_id, t.posted_on, t.amount_cents, t.payee, t.memo, t.category_id, t.status, t.source, a.source AS account_source
+     FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE t.id = ?`,
+    id,
+  );
+}
+
+/** A line you typed: any pending one, or a posted one in an account you keep by hand. Bank lines never. */
+function deletable(line: ManualLine): boolean {
+  return line.source === "manual" && (line.status === "pending" || (line.status === "posted" && line.account_source === "manual"));
+}
+
+/** Lines you typed into an account you keep by hand can be corrected. */
+function editable(line: ManualLine): boolean {
+  return line.source === "manual" && line.account_source === "manual" && (line.status === "pending" || line.status === "posted");
+}
+
+function snapshot(line: ManualLine): Record<string, unknown> {
+  return { date: line.posted_on, amountCents: line.amount_cents, payee: line.payee, memo: line.memo, categoryId: line.category_id, accountId: line.account_id };
+}
+
+/**
+ * Deletes a line you typed (see `deletable`). If it is one side of a transfer whose other side you
+ * also typed, both sides go, so the transfer cannot leave money behind in one account. A bill
+ * occurrence it paid goes back to expected.
+ */
 export async function deleteManual(db: D1Database, actor: string, id: string): Promise<Op> {
-  const tx = await first<{ source: string; status: string }>(db, "SELECT source, status FROM transactions WHERE id = ?", id);
-  if (!tx || tx.source !== "manual" || tx.status !== "pending") return { ok: false, error: "not_found" };
+  const line = await manualLine(db, id);
+  if (!line || !deletable(line)) return { ok: false, error: "not_found" };
+  const link = await first<{ outflow_id: string; inflow_id: string }>(
+    db,
+    "SELECT outflow_id, inflow_id FROM transfers WHERE outflow_id = ? OR inflow_id = ?",
+    id,
+    id,
+  );
+  const lines = [line];
+  if (link) {
+    const other = await manualLine(db, link.outflow_id === id ? link.inflow_id : link.outflow_id);
+    if (other && deletable(other)) lines.push(other);
+  }
+  const statements: D1PreparedStatement[] = [stmt(db, "DELETE FROM transfers WHERE outflow_id = ? OR inflow_id = ?", id, id)];
+  for (const item of lines) {
+    statements.push(
+      stmt(db, "UPDATE bill_occurrences SET status = 'expected', transaction_id = NULL WHERE transaction_id = ?", item.id),
+      stmt(db, "DELETE FROM match_decisions WHERE manual_id = ?", item.id),
+      stmt(db, "DELETE FROM transactions WHERE id = ?", item.id),
+      auditStmt(db, actor, "delete", "transaction", item.id, snapshot(item), null),
+    );
+  }
+  await runBatch(db, statements);
+  return { ok: true };
+}
+
+export interface ManualEdit {
+  date?: string;
+  amountCents?: number;
+  payee?: string;
+  memo?: string;
+  categoryId?: string | null;
+}
+
+/**
+ * Corrects a line you typed into a manual account. Fields left out keep their value. One side of
+ * a transfer cannot change its date or amount on its own (`in_transfer`); delete the transfer and
+ * enter it again.
+ */
+export async function updateManual(db: D1Database, actor: string, id: string, edit: ManualEdit): Promise<Op> {
+  const line = await manualLine(db, id);
+  if (!line || !editable(line)) return { ok: false, error: "not_found" };
+  const next = {
+    date: edit.date ?? line.posted_on,
+    amountCents: edit.amountCents ?? line.amount_cents,
+    payee: (edit.payee ?? line.payee).trim(),
+    memo: (edit.memo ?? line.memo).trim(),
+    categoryId: edit.categoryId === undefined ? line.category_id : edit.categoryId,
+  };
+  if (!dateOk(next.date)) return { ok: false, error: "bad_date" };
+  if (!requireCents(next.amountCents) || next.amountCents === 0) return { ok: false, error: "bad_amount" };
+  if (next.payee.length > 200 || next.memo.length > 500) return { ok: false, error: "bad_name" };
+  if (next.categoryId) {
+    const category = await first(db, "SELECT id FROM categories WHERE id = ?", next.categoryId);
+    if (!category) return { ok: false, error: "not_found" };
+  }
+  if (next.date !== line.posted_on || next.amountCents !== line.amount_cents) {
+    const link = await first(db, "SELECT id FROM transfers WHERE outflow_id = ? OR inflow_id = ?", id, id);
+    if (link) return { ok: false, error: "in_transfer" };
+  }
   await runBatch(db, [
-    stmt(db, "DELETE FROM transfers WHERE outflow_id = ? OR inflow_id = ?", id, id),
-    stmt(db, "DELETE FROM transactions WHERE id = ?", id),
-    auditStmt(db, actor, "delete", "transaction", id, null, null),
+    stmt(
+      db,
+      "UPDATE transactions SET posted_on = ?, amount_cents = ?, payee = ?, memo = ?, category_id = ?, updated_at = ? WHERE id = ?",
+      next.date,
+      next.amountCents,
+      next.payee,
+      next.memo,
+      next.categoryId,
+      nowIso(),
+      id,
+    ),
+    auditStmt(db, actor, "update", "transaction", id, snapshot(line), { ...next, accountId: line.account_id }),
   ]);
   return { ok: true };
 }
