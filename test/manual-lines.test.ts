@@ -63,6 +63,32 @@ describe("deleting manual lines", () => {
     expect(audits(db, "delete")).toHaveLength(2);
   });
 
+  it("refuses to delete one side of a transfer when the bank has matched the other side", async () => {
+    const db = wallet();
+    db.run("UPDATE accounts SET balance_cents = 0, available_cents = 0, balance_at = '2026-12-01T00:00:00.000Z' WHERE id = 'bank'");
+    const ready = async () => (await computeBudget(db, MONTH, TODAY)).readyToAssignCents;
+    expect(await createTransfer(db, "t", { fromId: "cash", toId: "bank", amountCents: 20_000, date: TODAY, payee: "", categoryId: null })).toEqual({ ok: true });
+    const link = db.rows<{ outflow_id: string; inflow_id: string }>("SELECT outflow_id, inflow_id FROM transfers")[0];
+    // The bank posts the deposit and Penny attaches it to the typed inflow (as planSync does).
+    db.run("UPDATE transactions SET status = 'posted', simplefin_id = 'dep-1' WHERE id = ?", link.inflow_id);
+    db.run("UPDATE accounts SET balance_cents = 20000, available_cents = 20000 WHERE id = 'bank'");
+    const before = await ready();
+    const rows = db.rows("SELECT * FROM transactions ORDER BY id");
+
+    expect(await deleteManual(db, "t", link.outflow_id)).toEqual({ ok: false, error: "in_transfer" });
+    expect(db.rows("SELECT * FROM transactions ORDER BY id")).toEqual(rows);
+    expect(count(db, "transfers")).toBe(1);
+    expect(await ready()).toBe(before);
+    expect(audits(db, "delete")).toEqual([]);
+
+    expect(await api(envFor(db), "DELETE", `/api/transactions/${link.outflow_id}`)).toEqual({ status: 400, body: { error: "in_transfer" } });
+    const form = await formPost(envFor(db), `/transactions/${link.outflow_id}/delete`, {});
+    expect(form.headers.get("location")).toContain("error=in_transfer");
+    expect(count(db, "transactions", "id = ?", link.outflow_id)).toBe(1);
+    // The bank side itself is never deletable.
+    expect(await deleteManual(db, "t", link.inflow_id)).toEqual({ ok: false, error: "not_found" });
+  });
+
   it("puts a bill occurrence it paid back to expected", async () => {
     const db = wallet();
     db.run(

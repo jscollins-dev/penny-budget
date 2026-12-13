@@ -360,8 +360,9 @@ function snapshot(line: ManualLine): Record<string, unknown> {
 }
 
 /**
- * Deletes a line you typed (see `deletable`). If it is one side of a transfer whose other side you
- * also typed, both sides go, so the transfer cannot leave money behind in one account. A bill
+ * Deletes a line you typed (see `deletable`). If it is one side of a transfer, both sides go, so the
+ * transfer cannot leave money behind in one account. When the other side cannot be deleted (it is a
+ * bank line, or the bank has posted it), nothing is deleted and the answer is `in_transfer`. A bill
  * occurrence it paid goes back to expected.
  */
 export async function deleteManual(db: D1Database, actor: string, id: string): Promise<Op> {
@@ -376,7 +377,10 @@ export async function deleteManual(db: D1Database, actor: string, id: string): P
   const lines = [line];
   if (link) {
     const other = await manualLine(db, link.outflow_id === id ? link.inflow_id : link.outflow_id);
-    if (other && deletable(other)) lines.push(other);
+    // The other side is a bank line, or a typed line the bank has posted. Deleting only this side
+    // would leave that money uncategorized in Ready to Assign, so refuse, as updateManual does.
+    if (other && !deletable(other)) return { ok: false, error: "in_transfer" };
+    if (other) lines.push(other);
   }
   const statements: D1PreparedStatement[] = [stmt(db, "DELETE FROM transfers WHERE outflow_id = ? OR inflow_id = ?", id, id)];
   for (const item of lines) {

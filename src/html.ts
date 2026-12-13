@@ -439,7 +439,7 @@ export const ERROR_TEXT: Record<string, string> = {
   same_account: "Choose two different accounts.",
   already_linked: "One of those lines is already part of a transfer.",
   bad_bill: "Check the bill: a weekly day is 0-6 (Sunday is 0), a monthly day is 1-31, a month is 1-12, a one-off bill needs a date, and flex days are 0-10.",
-  in_transfer: "This line is one side of a transfer. Delete the transfer and enter it again to change its date or amount.",
+  in_transfer: "This line is one side of a transfer. Its date and amount cannot change on their own, and it cannot be deleted while the other side is a line from your bank.",
   already_imported: "Categories already exist. The YNAB import runs once.",
   cap: "The SimpleFIN daily request cap is reached.",
   killed: "Sync is turned off.",

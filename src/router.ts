@@ -285,7 +285,7 @@ async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Pro
     const id = decodeURIComponent(deletePost[1]);
     const tx = await first<{ account_id: string }>(env.DB, "SELECT account_id FROM transactions WHERE id = ?", id);
     const result = await deleteManual(env.DB, actor.id, id);
-    return redirect(`/accounts/${tx?.account_id ?? ""}${result.ok ? "" : "?error=not_found"}`);
+    return redirect(`/accounts/${tx?.account_id ?? ""}${result.ok ? "" : `?error=${result.error}`}`);
   }
   if (request.method === "POST" && path === "/transfers") {
     const denied = mustWrite(actor);
