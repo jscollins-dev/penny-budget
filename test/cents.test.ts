@@ -82,7 +82,7 @@ describe("JSON API amount checks", () => {
   async function post(db: ReturnType<typeof freshDb>, path: string, body: unknown) {
     const request = new Request(`https://penny.example.test${path}`, {
       method: "POST",
-      headers: { "content-type": "application/json" },
+      headers: { origin: "https://penny.example.test", "content-type": "application/json" },
       body: JSON.stringify(body),
     });
     const response = await worker.fetch(request, envFor(db));

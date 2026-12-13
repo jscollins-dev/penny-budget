@@ -1,4 +1,4 @@
-import { authenticate, issueToken, type Actor } from "./auth";
+import { authenticate, bearerToken, issueToken, type Actor } from "./auth";
 import { parseMoney, requireCents } from "./domain/cents";
 import { all, exec, first } from "./db";
 import type { AppEnv } from "./env";
@@ -40,21 +40,42 @@ export async function route(request: Request, env: AppEnv): Promise<Response> {
   const url = new URL(request.url);
   if (request.method === "GET" && STATIC.test(url.pathname)) return asset(request, env, url.pathname);
   if (request.method !== "GET" && request.method !== "HEAD") {
-    const origin = request.headers.get("origin");
-    if (origin) {
-      let host = "";
-      try {
-        host = new URL(origin).host;
-      } catch {
-        return json({ error: "bad_origin" }, 403);
-      }
-      if (host !== url.host) return json({ error: "bad_origin" }, 403);
-    }
+    const denied = crossSiteDenied(request, url);
+    if (denied) return denied;
   }
   const auth = await authenticate(request, env, env.DB);
   if (auth instanceof Response) return auth;
   if (url.pathname.startsWith("/api/")) return api(request, env, auth, url);
   return pages(request, env, auth, url);
+}
+
+/**
+ * CSRF defense for state-changing requests. A request with a bearer token is exempt: a browser
+ * never attaches one by itself, and a cross-site page cannot add it without a CORS preflight,
+ * which Penny never answers. Every other write (Access cookie or local mode) must show it came
+ * from this host: `Origin` equal to the host, or, when there is no `Origin`,
+ * `Sec-Fetch-Site: same-origin`. A write with neither is refused.
+ * JSON API writes (POST, PUT, PATCH under /api/) must also be `application/json`, so a
+ * cross-site "simple" `text/plain` or form post cannot reach the JSON API.
+ */
+export function crossSiteDenied(request: Request, url: URL): Response | null {
+  if (url.pathname.startsWith("/api/") && ["POST", "PUT", "PATCH"].includes(request.method)) {
+    const type = (request.headers.get("content-type") ?? "").split(";")[0].trim().toLowerCase();
+    if (type !== "application/json") return json({ error: "bad_content_type" }, 415);
+  }
+  if (bearerToken(request)) return null;
+  const origin = request.headers.get("origin");
+  if (origin !== null) {
+    let host = "";
+    try {
+      host = new URL(origin).host;
+    } catch {
+      return json({ error: "bad_origin" }, 403);
+    }
+    return host === url.host ? null : json({ error: "bad_origin" }, 403);
+  }
+  if (request.headers.get("sec-fetch-site") === "same-origin") return null;
+  return json({ error: "bad_origin" }, 403);
 }
 
 async function asset(request: Request, env: AppEnv, pathname: string): Promise<Response> {

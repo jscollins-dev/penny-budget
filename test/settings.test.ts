@@ -85,7 +85,7 @@ describe("settings routes", () => {
     const response = await worker.fetch(
       new Request("https://penny.example.test/api/settings", {
         method: "PATCH",
-        headers: { "content-type": "application/json" },
+        headers: { origin: "https://penny.example.test", "content-type": "application/json" },
         body: JSON.stringify(body),
       }),
       envFor(db),
@@ -112,7 +112,7 @@ describe("settings routes", () => {
     const response = await worker.fetch(
       new Request("https://penny.example.test/settings", {
         method: "POST",
-        headers: { "content-type": "application/x-www-form-urlencoded" },
+        headers: { origin: "https://penny.example.test", "content-type": "application/x-www-form-urlencoded" },
         body: form.toString(),
       }),
       envFor(db),

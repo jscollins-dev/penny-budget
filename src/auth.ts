@@ -83,8 +83,7 @@ export async function authenticate(request: Request, env: AppEnv, db: D1Database
     actor = { id: "local", role: "write" };
   }
 
-  const header = request.headers.get("Authorization") ?? "";
-  const bearer = header.toLowerCase().startsWith("bearer ") ? header.slice(7).trim() : "";
+  const bearer = bearerToken(request);
   if (bearer) {
     const token = await first<{ name: string; role: "read" | "write"; id: string }>(
       db,
@@ -96,6 +95,12 @@ export async function authenticate(request: Request, env: AppEnv, db: D1Database
     actor = { id: token.name, role: token.role };
   }
   return actor;
+}
+
+/** The `Authorization: Bearer ...` value, or "" when there is none. A browser never adds this header by itself. */
+export function bearerToken(request: Request): string {
+  const header = request.headers.get("Authorization") ?? "";
+  return header.toLowerCase().startsWith("bearer ") ? header.slice(7).trim() : "";
 }
 
 function unauthorized(request: Request): Response {

@@ -91,7 +91,7 @@ describe("credit-card feeds", () => {
     const response = await worker.fetch(
       new Request("https://penny.example.test/review/account", {
         method: "POST",
-        headers: { "content-type": "application/x-www-form-urlencoded" },
+        headers: { origin: "https://penny.example.test", "content-type": "application/x-www-form-urlencoded" },
         body: new URLSearchParams({ account_id: id, kind: "tracking" }).toString(),
       }),
       envFor(db),

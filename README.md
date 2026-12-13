@@ -79,6 +79,10 @@ Create an Access application for the hostname you will deploy, and a policy that
 
 Penny checks `Cf-Access-Jwt-Assertion` on every request, including CSS, the service worker, and the API. `REQUIRE_ACCESS` is `"true"` in `wrangler.jsonc`. Leave it that way on a public deployment.
 
+In the Access application's settings, under cookie settings, set the `CF_Authorization` cookie's SameSite attribute to `Lax` (or `Strict`). Then another site cannot make your browser send the Access cookie with a cross-site post.
+
+Penny also checks every write itself. A form post or other write without a bearer token must carry an `Origin` header equal to Penny's host, or, when the browser sends no `Origin`, `Sec-Fetch-Site: same-origin`. A write with neither is refused with 403 `bad_origin`. Browsers send these headers on their own, so the dashboard works as usual.
+
 ### 4. Secrets
 
 Generate a Web Push key pair. The command prints three lines and writes nothing to disk.
@@ -144,7 +148,7 @@ There is no AI in the app. The API is there so a tool you run can read and write
 
 ## API
 
-All routes are under `/api`. Responses are JSON. Writes expect `application/json`. Every `*_cents` field must be a JSON integer within ±100,000,000,000. A fraction, a string or a missing amount returns 400 `bad_amount`. The database also refuses non-integer amounts.
+All routes are under `/api`. Responses are JSON. A `POST`, `PUT` or `PATCH` must send `content-type: application/json`, or it gets 415 `bad_content_type`, even when it has no body (such as `POST /api/sync`). `DELETE` needs no body. A call with `Authorization: Bearer penny_...` needs no `Origin` header; a call without one must come from Penny's own origin (see Cloudflare Access above). Every `*_cents` field must be a JSON integer within ±100,000,000,000. A fraction, a string or a missing amount returns 400 `bad_amount`. The database also refuses non-integer amounts.
 
 | Method | Path | |
 | --- | --- | --- |
