@@ -21,31 +21,31 @@ describe("rebuildForecast against D1", () => {
   it("plans each occurrence in the forecast window once, and a second run changes nothing", async () => {
     const db = withMonthlyBill(15);
     await rebuildForecast(db);
-    const first = db.rows<{ occurs_on: string }>("SELECT occurs_on FROM bill_occurrences ORDER BY occurs_on");
+    const first = db.rows<{ nominal_on: string }>("SELECT nominal_on FROM bill_occurrences ORDER BY nominal_on");
     expect(first.length).toBeGreaterThanOrEqual(1);
     expect(first.length).toBeLessThanOrEqual(2);
     for (const row of first) {
-      expect(row.occurs_on.slice(8, 10)).toBe("15");
-      expect(row.occurs_on >= today() && row.occurs_on <= addDays(today(), 44)).toBe(true);
+      expect(row.nominal_on.slice(8, 10)).toBe("15");
+      expect(row.nominal_on >= today() && row.nominal_on <= addDays(today(), 44)).toBe(true);
     }
     await rebuildForecast(db);
-    expect(db.rows("SELECT occurs_on FROM bill_occurrences ORDER BY occurs_on")).toEqual(first);
+    expect(db.rows("SELECT nominal_on FROM bill_occurrences ORDER BY nominal_on")).toEqual(first);
   });
 
   it("follows a schedule change, keeps paid and skipped occurrences, and marks past ones late", async () => {
     const db = withMonthlyBill(15);
     await rebuildForecast(db);
-    db.run("INSERT INTO bill_occurrences (id, bill_id, occurs_on, amount_cents, status) VALUES ('past', 'rent', ?, 120000, 'expected')", addDays(today(), -3));
-    db.run("INSERT INTO bill_occurrences (id, bill_id, occurs_on, amount_cents, status) VALUES ('skip', 'rent', ?, 120000, 'skipped')", addDays(today(), 1));
+    db.run("INSERT INTO bill_occurrences (id, bill_id, nominal_on, amount_cents, status) VALUES ('past', 'rent', ?, 120000, 'expected')", addDays(today(), -3));
+    db.run("INSERT INTO bill_occurrences (id, bill_id, nominal_on, amount_cents, status) VALUES ('skip', 'rent', ?, 120000, 'skipped')", addDays(today(), 1));
     db.run("UPDATE bills SET schedule_day = 20, amount_cents = 125000");
     await rebuildForecast(db);
-    const rows = db.rows<{ id: string; occurs_on: string; status: string; amount_cents: number }>("SELECT id, occurs_on, status, amount_cents FROM bill_occurrences ORDER BY occurs_on");
+    const rows = db.rows<{ id: string; nominal_on: string; status: string; amount_cents: number }>("SELECT id, nominal_on, status, amount_cents FROM bill_occurrences ORDER BY nominal_on");
     expect(rows.find((row) => row.id === "past")?.status).toBe("late");
     expect(rows.find((row) => row.id === "skip")?.status).toBe("skipped");
     const planned = rows.filter((row) => row.status === "expected");
     expect(planned.length).toBeGreaterThan(0);
     for (const row of planned) {
-      expect(row.occurs_on.slice(8, 10)).toBe("20");
+      expect(row.nominal_on.slice(8, 10)).toBe("20");
       expect(row.amount_cents).toBe(125_000);
     }
   });

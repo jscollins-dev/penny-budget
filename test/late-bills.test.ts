@@ -34,7 +34,7 @@ async function overdue(daysAgo: number, options: { pattern?: string } = {}) {
   ).toEqual({ ok: true });
   const billId = db.rows<{ id: string }>("SELECT id FROM bills")[0].id;
   // The occurrence was planned while its day was still ahead.
-  db.run("INSERT INTO bill_occurrences (id, bill_id, occurs_on, amount_cents, status) VALUES ('occ', ?, ?, 9000, 'expected')", billId, due);
+  db.run("INSERT INTO bill_occurrences (id, bill_id, nominal_on, amount_cents, status) VALUES ('occ', ?, ?, 9000, 'expected')", billId, due);
   await rebuildForecast(db);
   return db;
 }
@@ -112,7 +112,7 @@ describe("late income", () => {
     expect(await bill("Rent", 150_000, addDays(today(), 1), "outflow", "landlord")).toEqual({ ok: true });
     const payId = db.rows<{ id: string }>("SELECT id FROM bills WHERE name = 'Paycheck'")[0].id;
     // Planned while its day was still ahead; it has not arrived.
-    db.run("INSERT INTO bill_occurrences (id, bill_id, occurs_on, amount_cents, status) VALUES ('pay', ?, ?, 200000, 'expected')", payId, addDays(today(), -1));
+    db.run("INSERT INTO bill_occurrences (id, bill_id, nominal_on, amount_cents, status) VALUES ('pay', ?, ?, 200000, 'expected')", payId, addDays(today(), -1));
     await rebuildForecast(db);
     expect(db.rows("SELECT status FROM bill_occurrences WHERE id = 'pay'")).toEqual([{ status: "late" }]);
 

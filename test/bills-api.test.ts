@@ -26,14 +26,14 @@ async function withBill() {
 describe("PATCH /api/bills/:id", () => {
   it("changes only the fields sent and replans the forecast", async () => {
     const { db, env, id } = await withBill();
-    expect(db.rows("SELECT occurs_on, amount_cents FROM bill_occurrences")).toEqual([{ occurs_on: addDays(today(), 3), amount_cents: 9_000 }]);
+    expect(db.rows("SELECT nominal_on, amount_cents FROM bill_occurrences")).toEqual([{ nominal_on: addDays(today(), 3), amount_cents: 9_000 }]);
     const response = await api(env, "PATCH", `/api/bills/${id}`, { amount_cents: 9_500, scheduleDate: addDays(today(), 5), categoryId: "utilities" });
     expect(response).toEqual({ status: 200, body: { ok: true } });
     expect(db.rows("SELECT name, amount_cents, schedule_date, category_id, payee_pattern FROM bills")).toEqual([
       { name: "City Power", amount_cents: 9_500, schedule_date: addDays(today(), 5), category_id: "utilities", payee_pattern: "city power" },
     ]);
-    expect(db.rows("SELECT occurs_on, amount_cents, status FROM bill_occurrences")).toEqual([
-      { occurs_on: addDays(today(), 5), amount_cents: 9_500, status: "expected" },
+    expect(db.rows("SELECT nominal_on, amount_cents, status FROM bill_occurrences")).toEqual([
+      { nominal_on: addDays(today(), 5), amount_cents: 9_500, status: "expected" },
     ]);
     const audit = db.rows<{ before_json: string }>("SELECT before_json FROM audit_log WHERE action = 'update' AND entity = 'bill'")[0];
     expect(JSON.parse(audit.before_json)).toMatchObject({ amount_cents: 9_000 });

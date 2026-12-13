@@ -86,7 +86,7 @@ async function seeded() {
     `INSERT INTO bills (id, name, amount_cents, amount_rule, schedule_kind, direction, account_id, date_certainty, created_at)
      VALUES ('bill', 'Rent', 1000, 'fixed', 'monthly', 'outflow', 'cash', 'confirmed', '2026-12-01T00:00:00Z')`,
   );
-  db.run("INSERT INTO bill_occurrences (id, bill_id, occurs_on, amount_cents, status) VALUES ('occ', 'bill', '2026-12-20', 1000, 'expected')");
+  db.run("INSERT INTO bill_occurrences (id, bill_id, nominal_on, amount_cents, status) VALUES ('occ', 'bill', '2026-12-20', 1000, 'expected')");
   db.run("INSERT INTO alerts (id, kind, dedup_key, amount_cents, body, push_body, created_at) VALUES ('alert', 'test', 'k', 0, 'b', 'p', '2026-12-01T00:00:00Z')");
   db.run("INSERT INTO push_subscriptions (id, endpoint, p256dh, auth, created_at) VALUES ('sub', 'https://push.example.test/s', 'a', 'b', '2026-12-01T00:00:00Z')");
   const token = await issueToken(db, "reader", "read");

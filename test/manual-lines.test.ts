@@ -70,7 +70,7 @@ describe("deleting manual lines", () => {
        VALUES ('rent', 'Rent', 3000, 'fixed', 'monthly', 'outflow', 'cash', 'confirmed', ?)`,
       "2026-12-01T00:00:00Z",
     );
-    db.run("INSERT INTO bill_occurrences (id, bill_id, occurs_on, amount_cents, status, transaction_id) VALUES ('o1', 'rent', '2026-12-10', 3000, 'paid', 'typo')");
+    db.run("INSERT INTO bill_occurrences (id, bill_id, nominal_on, amount_cents, status, transaction_id) VALUES ('o1', 'rent', '2026-12-10', 3000, 'paid', 'typo')");
     expect(await deleteManual(db, "t", "typo")).toEqual({ ok: true });
     expect(db.rows("SELECT status, transaction_id FROM bill_occurrences")).toEqual([{ status: "expected", transaction_id: null }]);
   });

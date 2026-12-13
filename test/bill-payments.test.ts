@@ -108,7 +108,7 @@ describe("paid matching against D1", () => {
        VALUES ('power', 'City Power', 9000, 'fixed', 'once', ?, 'outflow', 'checking', 'city power', 'confirmed', '2026-12-01T00:00:00Z')`,
       addDays(today(), -1),
     );
-    db.run("INSERT INTO bill_occurrences (id, bill_id, occurs_on, amount_cents, status) VALUES ('occ', 'power', ?, 9000, 'expected')", addDays(today(), -1));
+    db.run("INSERT INTO bill_occurrences (id, bill_id, nominal_on, amount_cents, status) VALUES ('occ', 'power', ?, 9000, 'expected')", addDays(today(), -1));
     return db;
   }
 
@@ -150,9 +150,9 @@ describe("paid matching against D1", () => {
     // The next occurrence, two days out, is within 5 days of the same bank line.
     db.run("UPDATE bills SET schedule_date = ?", addDays(today(), 2));
     await rebuildForecast(db);
-    expect(db.rows("SELECT occurs_on, status, transaction_id FROM bill_occurrences ORDER BY occurs_on")).toEqual([
-      { occurs_on: addDays(today(), -1), status: "paid", transaction_id: "pay" },
-      { occurs_on: addDays(today(), 2), status: "expected", transaction_id: null },
+    expect(db.rows("SELECT nominal_on, status, transaction_id FROM bill_occurrences ORDER BY nominal_on")).toEqual([
+      { nominal_on: addDays(today(), -1), status: "paid", transaction_id: "pay" },
+      { nominal_on: addDays(today(), 2), status: "expected", transaction_id: null },
     ]);
   });
 
@@ -160,7 +160,7 @@ describe("paid matching against D1", () => {
     const db = billDueYesterday();
     addTx(db, "refund", "checking", 9_000, { source: "bank", payee: "CITY POWER", date: today(), simplefinId: "b2" });
     expect(await api(envFor(db), "POST", "/api/review/bill-paid", { occurrence_id: "occ", transaction_id: "refund" })).toEqual({ status: 400, body: { error: "bad_pair" } });
-    db.run("INSERT INTO bill_occurrences (id, bill_id, occurs_on, amount_cents, status, transaction_id) VALUES ('old', 'power', '2026-11-01', 9000, 'paid', 'refund')");
+    db.run("INSERT INTO bill_occurrences (id, bill_id, nominal_on, amount_cents, status, transaction_id) VALUES ('old', 'power', '2026-11-01', 9000, 'paid', 'refund')");
     addTx(db, "pay", "checking", -9_000, { source: "bank", payee: "CITY POWER", date: today(), simplefinId: "b3" });
     db.run("UPDATE bill_occurrences SET transaction_id = 'pay' WHERE id = 'old'");
     expect(await api(envFor(db), "POST", "/api/review/bill-paid", { occurrence_id: "occ", transaction_id: "pay" })).toEqual({ status: 400, body: { error: "already_linked" } });

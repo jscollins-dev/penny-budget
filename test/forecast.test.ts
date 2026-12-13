@@ -144,3 +144,25 @@ describe("forecast and shortfall", () => {
     });
   });
 });
+
+describe("planned and nominal dates", () => {
+  it("plans from the nominal date, and only marks late after the last due day", async () => {
+    const { plannedDate, lastDueDate, legacyNominalDate, payWindowDays } = await import("../src/domain/forecast");
+    expect(plannedDate("2026-12-15", "outflow", "about", 2, "2026-12-11")).toBe("2026-12-13");
+    expect(plannedDate("2026-12-15", "outflow", "about", 2, "2026-12-14")).toBe("2026-12-14");
+    expect(plannedDate("2026-12-15", "outflow", "about", 2, "2026-12-15")).toBe("2026-12-15");
+    expect(plannedDate("2026-12-15", "income", "about", 2, "2026-12-11")).toBe("2026-12-17");
+    expect(plannedDate("2026-12-15", "outflow", "confirmed", 2, "2026-12-11")).toBe("2026-12-15");
+    expect(lastDueDate("2026-12-15", "outflow", "about", 2)).toBe("2026-12-15");
+    expect(lastDueDate("2026-12-15", "income", "about", 2)).toBe("2026-12-17");
+    expect(lastDueDate("2026-12-15", "income", "confirmed", 2)).toBe("2026-12-15");
+    const monthly = { scheduleKind: "monthly" as const, scheduleDay: 15, scheduleMonth: null, scheduleDate: null };
+    expect(legacyNominalDate({ ...monthly, direction: "outflow" }, "2026-12-13")).toBe("2026-12-15");
+    expect(legacyNominalDate({ ...monthly, direction: "outflow" }, "2026-12-15")).toBe("2026-12-15");
+    expect(legacyNominalDate({ ...monthly, direction: "income" }, "2026-12-17")).toBe("2026-12-15");
+    expect(legacyNominalDate({ ...monthly, scheduleDay: 1, direction: "outflow" }, "2026-12-29")).toBe("2027-01-01");
+    expect(payWindowDays("about", 8)).toBe(8);
+    expect(payWindowDays("about", 2)).toBe(5);
+    expect(payWindowDays("confirmed", 8)).toBe(5);
+  });
+});

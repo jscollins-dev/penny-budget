@@ -15,7 +15,7 @@ describe("0006 schema rules", () => {
     expect(indexNames(db, "transfers")).toEqual(["idx_transfers_inflow", "idx_transfers_outflow"]);
     expect(indexNames(db, "alerts")).toContain("idx_alerts_open");
     expect(indexNames(db, "audit_log")).toEqual(["idx_audit_at"]);
-    expect(indexNames(db, "bill_occurrences")).toEqual(["idx_occurrences_date", "idx_occurrences_tx"]);
+    expect(indexNames(db, "bill_occurrences")).toEqual(["idx_occurrences_date", "idx_occurrences_legacy", "idx_occurrences_tx"]);
   });
 
   it("refuses a second link for a line that is already linked", () => {
@@ -49,7 +49,7 @@ describe("0006 schema rules", () => {
         STAMP,
       ),
     ).toThrow(/FOREIGN KEY/);
-    expect(() => db.run("INSERT INTO bill_occurrences (id, bill_id, occurs_on, amount_cents, status) VALUES ('o', 'ghost', '2026-12-01', 1, 'expected')")).toThrow(/FOREIGN KEY/);
+    expect(() => db.run("INSERT INTO bill_occurrences (id, bill_id, nominal_on, amount_cents, status) VALUES ('o', 'ghost', '2026-12-01', 1, 'expected')")).toThrow(/FOREIGN KEY/);
     expect(() =>
       db.run("INSERT INTO categories (id, group_id, name, sort_order, created_at) VALUES ('c2', 'no-group', 'X', 1, ?)", STAMP),
     ).toThrow(/FOREIGN KEY/);
@@ -69,7 +69,7 @@ describe("0006 schema rules", () => {
        VALUES ('rent', 'Rent', 500, 'fixed', 'monthly', 'outflow', 'a', 'confirmed', ?)`,
       STAMP,
     );
-    db.run("INSERT INTO bill_occurrences (id, bill_id, occurs_on, amount_cents, status, transaction_id) VALUES ('o1', 'rent', '2026-12-10', 500, 'paid', 'out')");
+    db.run("INSERT INTO bill_occurrences (id, bill_id, nominal_on, amount_cents, status, transaction_id) VALUES ('o1', 'rent', '2026-12-10', 500, 'paid', 'out')");
     db.run("DELETE FROM transactions WHERE id = 'out'");
     expect(count(db, "transfers")).toBe(0);
     expect(db.rows("SELECT status, transaction_id FROM bill_occurrences")).toEqual([{ status: "paid", transaction_id: null }]);

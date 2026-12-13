@@ -32,6 +32,25 @@ export async function runBatch(db: D1Database, statements: D1PreparedStatement[]
   return results.map((result) => result.meta?.changes ?? 0);
 }
 
+/**
+ * The most statements Penny sends in one batch. D1 documents no statement count limit for a batch,
+ * but each batch is one transaction, and a smaller one keeps each well inside the per-query
+ * duration limit. A batch counts as one query against the per-invocation limit.
+ */
+export const BATCH_LIMIT = 100;
+
+/**
+ * Runs statements in batches of at most BATCH_LIMIT. Each batch is atomic on its own; use this only
+ * where a partial run is safe to repeat (the forecast rebuild, bill payment marks).
+ */
+export async function runChunked(db: D1Database, statements: D1PreparedStatement[]): Promise<number[]> {
+  const changes: number[] = [];
+  for (let i = 0; i < statements.length; i += BATCH_LIMIT) {
+    changes.push(...(await runBatch(db, statements.slice(i, i + BATCH_LIMIT))));
+  }
+  return changes;
+}
+
 export function nid(): string {
   return crypto.randomUUID();
 }

@@ -17,19 +17,50 @@ export interface BillSpec {
   amountCents: number;
 }
 
-/** Outflows land on the earliest plausible day. Income lands on the latest, so a late deposit cannot hide a shortfall. */
-export function resolveForecastDate(
-  nominal: string,
-  direction: Direction,
-  certainty: Certainty,
-  flexDays: number,
-  from: string,
-): string | null {
+/**
+ * The day an occurrence is planned on, worked out when the forecast is read. Occurrences are stored by
+ * their nominal date (the bill's own date); only the plan moves.
+ * - A confirmed date is planned on its nominal date.
+ * - An "about" outflow is planned `flexDays` early, and never before today. Once its nominal date has
+ *   passed it is late (see lastDueDate) and the forecast puts it on today.
+ * - "About" income is planned `flexDays` late, so a late deposit cannot hide a shortfall.
+ */
+export function plannedDate(nominal: string, direction: Direction, certainty: Certainty, flexDays: number, today: string): string {
   if (certainty === "confirmed") return nominal;
-  const shifted = direction === "income" ? addDays(nominal, flexDays) : addDays(nominal, -flexDays);
-  if (direction === "outflow" && shifted < from && nominal >= from) return from;
-  return shifted;
+  if (direction === "income") return addDays(nominal, flexDays);
+  const early = addDays(nominal, -flexDays);
+  return early < today ? today : early;
 }
+
+/** The last day an occurrence is on time. From the day after, an unpaid occurrence is late. */
+export function lastDueDate(nominal: string, direction: Direction, certainty: Certainty, flexDays: number): string {
+  return certainty === "about" && direction === "income" ? addDays(nominal, flexDays) : nominal;
+}
+
+/** The nominal dates a bill's schedule gives from `from` through `end`, both included. */
+export function scheduleDates(bill: Pick<BillSpec, "scheduleKind" | "scheduleDay" | "scheduleMonth" | "scheduleDate">, from: string, end: string): string[] {
+  if (bill.scheduleKind === "once") return bill.scheduleDate && bill.scheduleDate >= from && bill.scheduleDate <= end ? [bill.scheduleDate] : [];
+  if (bill.scheduleKind === "weekly") return weeklyDates(bill.scheduleDay ?? 0, from, end);
+  if (bill.scheduleKind === "monthly") return monthlyDates(bill.scheduleDay ?? 1, from, end);
+  return yearlyDates(bill.scheduleMonth ?? 1, bill.scheduleDay ?? 1, from, end);
+}
+
+/**
+ * The nominal date of an occurrence stored before migration 0007, when rows held the planned date.
+ * An "about" outflow was planned on or before its nominal date, so the nominal date is the first
+ * schedule date on or after the stored one; income was planned on or after it, so it is the last
+ * schedule date on or before. A confirmed row's stored date is already nominal. When the schedule
+ * has changed and nothing is near, the stored date is kept.
+ */
+export function legacyNominalDate(bill: Pick<BillSpec, "scheduleKind" | "scheduleDay" | "scheduleMonth" | "scheduleDate" | "direction">, stored: string): string {
+  const near = scheduleDates(bill, addDays(stored, -MAX_FLEX_DAYS), addDays(stored, MAX_FLEX_DAYS));
+  if (near.includes(stored)) return stored;
+  if (bill.direction === "outflow") return near.find((date) => date > stored) ?? stored;
+  return [...near].reverse().find((date) => date < stored) ?? stored;
+}
+
+/** The largest flex Settings and bills accept. */
+export const MAX_FLEX_DAYS = 10;
 
 export function resolvedAmount(rule: AmountRule, fixedCents: number, recentPaidCents: number[]): number {
   if (rule === "highest_of_last_3" && recentPaidCents.length > 0) {
@@ -39,6 +70,7 @@ export function resolvedAmount(rule: AmountRule, fixedCents: number, recentPaidC
   return fixedCents;
 }
 
+/** The occurrences to plan: every nominal date from `from` for `dayCount` days, with its planned date. */
 export function expandBill(
   bill: BillSpec,
   from: string,
@@ -46,25 +78,12 @@ export function expandBill(
   recentPaidCents: number[],
 ): { nominal: string; forecast: string; amountCents: number }[] {
   const end = addDays(from, dayCount - 1);
-  let nominals: string[] = [];
-  if (bill.scheduleKind === "once") {
-    if (bill.scheduleDate) nominals = [bill.scheduleDate];
-  } else if (bill.scheduleKind === "weekly") {
-    nominals = weeklyDates(bill.scheduleDay ?? 0, from, end);
-  } else if (bill.scheduleKind === "monthly") {
-    nominals = monthlyDates(bill.scheduleDay ?? 1, from, end);
-  } else {
-    nominals = yearlyDates(bill.scheduleMonth ?? 1, bill.scheduleDay ?? 1, from, end);
-  }
   const amountCents = resolvedAmount(bill.amountRule, bill.amountCents, recentPaidCents);
-  const out: { nominal: string; forecast: string; amountCents: number }[] = [];
-  for (const nominal of nominals) {
-    if (nominal < from || nominal > end) continue;
-    const forecast = resolveForecastDate(nominal, bill.direction, bill.dateCertainty, bill.flexDays, from);
-    if (!forecast || forecast < from || forecast > end) continue;
-    out.push({ nominal, forecast, amountCents });
-  }
-  return out;
+  return scheduleDates(bill, from, end).map((nominal) => ({
+    nominal,
+    forecast: plannedDate(nominal, bill.direction, bill.dateCertainty, bill.flexDays, from),
+    amountCents,
+  }));
 }
 
 export interface ForecastEvent {
@@ -162,6 +181,11 @@ export function isReturnOrFee(payee: string): boolean {
 /** A bank line can pay an occurrence dated up to this many days before or after it. */
 export const PAY_MATCH_DAYS = 5;
 
+/** The match window for a bill: PAY_MATCH_DAYS, or its flex days when its date is "about" and the flex is wider. */
+export function payWindowDays(certainty: Certainty, flexDays: number): number {
+  return certainty === "about" ? Math.max(PAY_MATCH_DAYS, flexDays) : PAY_MATCH_DAYS;
+}
+
 /**
  * Whether a payment is close enough to the expected amount to mark the bill paid on its own.
  * A fixed bill allows 10% or $1 either way, whichever is more. For "highest of the last 3" the
@@ -184,7 +208,8 @@ export interface PaymentMatch {
 /**
  * Pairs posted bank lines with open (expected or late) bill occurrences.
  * - A line must match the bill's payee pattern, direction and account (when the bill has one),
- *   and fall within PAY_MATCH_DAYS of the occurrence, counted in real days.
+ *   and fall within the bill's window (`windowDays`, default PAY_MATCH_DAYS) of the occurrence's
+ *   nominal date, counted in real days.
  * - A line already recorded as paying an occurrence (`usedTxIds`) is not used again, and each
  *   occurrence and line is used at most once per run.
  * - The nearest occurrence wins. A tie between two different bills is left alone.
@@ -192,7 +217,7 @@ export interface PaymentMatch {
  */
 export function matchBillPayments(input: {
   txs: { id: string; accountId: string; date: string; amountCents: number; payee: string }[];
-  bills: { id: string; accountId: string | null; payeePattern: string; direction: Direction; amountRule: AmountRule }[];
+  bills: { id: string; accountId: string | null; payeePattern: string; direction: Direction; amountRule: AmountRule; windowDays?: number }[];
   occurrences: { id: string; billId: string; date: string; amountCents: number }[];
   usedTxIds: Set<string>;
 }): { paid: PaymentMatch[]; review: PaymentMatch[] } {
@@ -211,7 +236,7 @@ export function matchBillPayments(input: {
       for (const occurrence of input.occurrences) {
         if (occurrence.billId !== bill.id || takenOccurrences.has(occurrence.id)) continue;
         const days = Math.abs(daysBetween(occurrence.date, tx.date));
-        if (days > PAY_MATCH_DAYS) continue;
+        if (days > (bill.windowDays ?? PAY_MATCH_DAYS)) continue;
         candidates.push({ occurrence, bill, days });
       }
     }

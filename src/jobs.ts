@@ -4,13 +4,15 @@ import { coverAccount, isStale, shortfallCopy, shortfallKind, shouldSendShortfal
 import {
   expandBill,
   isReturnOrFee,
+  lastDueDate,
+  legacyNominalDate,
   projectBalance,
   shortfallCents,
   windowLowest,
   type BillSpec,
 } from "./domain/forecast";
 import { SIMPLEFIN_DAILY_CAP, planSync, planTransfers, shouldRunScheduledSync, syncStartUnix, type BankRow, type LedgerTx } from "./domain/sync";
-import { all, exec, first, nid, nowIso, runBatch, stmt } from "./db";
+import { all, exec, first, nid, nowIso, runBatch, runChunked, stmt } from "./db";
 import type { AppEnv } from "./env";
 import { log } from "./log";
 import { balances, billPaymentPlan, forecastEvents, todayIn, type AccountRow } from "./read";
@@ -526,79 +528,153 @@ async function linkFreshTransfers(db: D1Database, freshIds: string[]): Promise<v
   await runBatch(db, statements);
 }
 
-export async function rebuildForecast(db: D1Database): Promise<void> {
-  const settings = await loadSettings(db);
+interface BillRow {
+  id: string;
+  name: string;
+  amount_cents: number;
+  amount_rule: BillSpec["amountRule"];
+  schedule_kind: BillSpec["scheduleKind"];
+  schedule_day: number | null;
+  schedule_month: number | null;
+  schedule_date: string | null;
+  direction: "outflow" | "income";
+  account_id: string | null;
+  payee_pattern: string;
+  date_certainty: BillSpec["dateCertainty"];
+  flex_days: number;
+  active: number;
+}
+
+interface OccurrenceRow {
+  id: string;
+  bill_id: string;
+  nominal_on: string | null;
+  legacy_on: string | null;
+  amount_cents: number;
+  status: "expected" | "paid" | "skipped" | "late";
+  transaction_id: string | null;
+}
+
+function billSpec(bill: BillRow, settings: Settings): BillSpec {
+  return {
+    scheduleKind: bill.schedule_kind,
+    scheduleDay: bill.schedule_day,
+    scheduleMonth: bill.schedule_month,
+    scheduleDate: bill.schedule_date,
+    direction: bill.direction,
+    dateCertainty: bill.date_certainty,
+    flexDays: bill.flex_days || settings.flexDays,
+    amountRule: bill.amount_rule,
+    amountCents: bill.amount_cents,
+  };
+}
+
+const OCCURRENCE_COLUMNS = "id, bill_id, nominal_on, legacy_on, amount_cents, status, transaction_id";
+
+/**
+ * Plans bill occurrences for the forecast window. Each occurrence is stored once, by its nominal date
+ * (the bill's own date); the early or late planned date is worked out when the forecast is read
+ * (see forecastEvents). An open occurrence turns late only once its last due day has passed.
+ * All writes go out in batches, so a rebuild costs a handful of D1 queries however many bills there are.
+ */
+export async function rebuildForecast(db: D1Database, loaded?: Settings): Promise<void> {
+  const settings = loaded ?? (await loadSettings(db));
   const today = todayIn(settings.timezone);
   const end = addDays(today, settings.forecastDays - 1);
-  const bills = await all<{
-    id: string;
-    name: string;
-    amount_cents: number;
-    amount_rule: BillSpec["amountRule"];
-    schedule_kind: BillSpec["scheduleKind"];
-    schedule_day: number | null;
-    schedule_month: number | null;
-    schedule_date: string | null;
-    direction: "outflow" | "income";
-    account_id: string | null;
-    payee_pattern: string;
-    date_certainty: BillSpec["dateCertainty"];
-    flex_days: number;
-    active: number;
-  }>(db, "SELECT * FROM bills WHERE active = 1");
-  const paid = await all<{ bill_id: string; amount_cents: number; occurs_on: string }>(
-    db,
-    "SELECT bill_id, amount_cents, occurs_on FROM bill_occurrences WHERE status = 'paid' ORDER BY occurs_on",
-  );
+  const bills = await all<BillRow>(db, "SELECT * FROM bills");
+  const billsById = new Map(bills.map((bill) => [bill.id, bill]));
+  const selectOpen = `SELECT ${OCCURRENCE_COLUMNS} FROM bill_occurrences
+     WHERE nominal_on IS NULL OR status IN ('expected', 'paid') OR nominal_on >= ? ORDER BY nominal_on`;
+  let rows = await all<OccurrenceRow>(db, selectOpen, today);
+  if (rows.some((row) => row.nominal_on === null)) {
+    await runChunked(db, backfillLegacy(db, await all<OccurrenceRow>(db, `SELECT ${OCCURRENCE_COLUMNS} FROM bill_occurrences`), billsById, settings));
+    rows = await all<OccurrenceRow>(db, selectOpen, today);
+  }
+  const statements: D1PreparedStatement[] = [];
   for (const bill of bills) {
-    const recent = paid.filter((row) => row.bill_id === bill.id).map((row) => row.amount_cents);
-    const dates = expandBill(
-      {
-        scheduleKind: bill.schedule_kind,
-        scheduleDay: bill.schedule_day,
-        scheduleMonth: bill.schedule_month,
-        scheduleDate: bill.schedule_date,
-        direction: bill.direction,
-        dateCertainty: bill.date_certainty,
-        flexDays: bill.flex_days || settings.flexDays,
-        amountRule: bill.amount_rule,
-        amountCents: bill.amount_cents,
-      },
-      today,
-      settings.forecastDays,
-      recent,
-    );
-    const wanted = new Set(dates.map((row) => row.forecast));
-    const existing = await all<{ id: string; occurs_on: string; status: string }>(
-      db,
-      "SELECT id, occurs_on, status FROM bill_occurrences WHERE bill_id = ?",
-      bill.id,
-    );
-    for (const row of existing) {
-      if (row.status === "expected" && row.occurs_on >= today && row.occurs_on <= end && !wanted.has(row.occurs_on)) {
-        await exec(db, "DELETE FROM bill_occurrences WHERE id = ?", row.id);
+    if (bill.active !== 1) continue;
+    const mine = rows.filter((row) => row.bill_id === bill.id);
+    const recent = mine.filter((row) => row.status === "paid").map((row) => row.amount_cents);
+    const spec = billSpec(bill, settings);
+    const dates = expandBill(spec, today, settings.forecastDays, recent);
+    const wanted = new Map(dates.map((row) => [row.nominal, row.amountCents]));
+    const existing = new Map(mine.filter((row) => row.nominal_on !== null).map((row) => [row.nominal_on as string, row]));
+    for (const row of mine) {
+      const nominal = row.nominal_on as string;
+      if (row.status === "expected" && nominal >= today && nominal <= end && !wanted.has(nominal)) {
+        statements.push(stmt(db, "DELETE FROM bill_occurrences WHERE id = ? AND status = 'expected'", row.id));
       }
     }
-    for (const row of dates) {
-      await exec(
-        db,
-        `INSERT INTO bill_occurrences (id, bill_id, occurs_on, amount_cents, status) VALUES (?, ?, ?, ?, 'expected')
-         ON CONFLICT(bill_id, occurs_on) DO UPDATE SET amount_cents = excluded.amount_cents
-         WHERE bill_occurrences.status = 'expected'`,
-        nid(),
-        bill.id,
-        row.forecast,
-        row.amountCents,
-      );
+    for (const [nominal, amountCents] of wanted) {
+      const row = existing.get(nominal);
+      if (!row) {
+        statements.push(
+          stmt(
+            db,
+            `INSERT INTO bill_occurrences (id, bill_id, nominal_on, amount_cents, status) VALUES (?, ?, ?, ?, 'expected')
+             ON CONFLICT(bill_id, nominal_on) DO NOTHING`,
+            nid(),
+            bill.id,
+            nominal,
+            amountCents,
+          ),
+        );
+      } else if (row.status === "expected" && row.amount_cents !== amountCents) {
+        statements.push(stmt(db, "UPDATE bill_occurrences SET amount_cents = ? WHERE id = ? AND status = 'expected'", amountCents, row.id));
+      }
     }
   }
-  await exec(db, "UPDATE bill_occurrences SET status = 'late' WHERE status = 'expected' AND occurs_on < ?", today);
-  await markPaidFromBank(db, today);
+  // Late once the last due day has passed: the nominal date, or for "about" income its latest day.
+  for (const row of rows) {
+    const bill = billsById.get(row.bill_id);
+    if (!bill || row.status !== "expected" || row.nominal_on === null) continue;
+    const spec = billSpec(bill, settings);
+    if (lastDueDate(row.nominal_on, spec.direction, spec.dateCertainty, spec.flexDays) < today) {
+      statements.push(stmt(db, "UPDATE bill_occurrences SET status = 'late' WHERE id = ? AND status = 'expected'", row.id));
+    }
+  }
+  await runChunked(db, statements);
+  await markPaidFromBank(db, today, settings);
+}
+
+const STATUS_RANK: Record<OccurrenceRow["status"], number> = { paid: 3, skipped: 2, late: 1, expected: 0 };
+
+/**
+ * Rows stored before migration 0007 held the planned date, and an "about" bill could have several
+ * rows for one due date. Each is given its nominal date; copies for the same due date are merged,
+ * keeping a paid or skipped one over a late or expected one.
+ */
+function backfillLegacy(db: D1Database, rows: OccurrenceRow[], billsById: Map<string, BillRow>, settings: Settings): D1PreparedStatement[] {
+  const groups = new Map<string, (OccurrenceRow & { nominal: string })[]>();
+  for (const row of rows) {
+    const bill = billsById.get(row.bill_id);
+    const nominal = row.nominal_on ?? (bill ? legacyNominalDate(billSpec(bill, settings), row.legacy_on as string) : (row.legacy_on as string));
+    const key = `${row.bill_id}|${nominal}`;
+    groups.set(key, [...(groups.get(key) ?? []), { ...row, nominal }]);
+  }
+  const deletes: D1PreparedStatement[] = [];
+  const updates: D1PreparedStatement[] = [];
+  for (const group of groups.values()) {
+    group.sort(
+      (a, b) =>
+        STATUS_RANK[b.status] - STATUS_RANK[a.status] ||
+        Number(a.nominal_on === null) - Number(b.nominal_on === null) ||
+        Number(b.transaction_id !== null) - Number(a.transaction_id !== null) ||
+        a.id.localeCompare(b.id),
+    );
+    const [keep, ...drop] = group;
+    for (const row of drop) deletes.push(stmt(db, "DELETE FROM bill_occurrences WHERE id = ?", row.id));
+    if (keep.nominal_on === null) {
+      updates.push(stmt(db, "UPDATE bill_occurrences SET nominal_on = ?, legacy_on = NULL WHERE id = ?", keep.nominal, keep.id));
+    }
+  }
+  // Deletes first, so a kept row never collides with a copy that is about to go.
+  return [...deletes, ...updates];
 }
 
 /** Marks open occurrences paid when a posted bank line clearly pays them. Unclear ones wait in Review. */
-async function markPaidFromBank(db: D1Database, today: string): Promise<void> {
-  const plan = await billPaymentPlan(db, today);
+async function markPaidFromBank(db: D1Database, today: string, settings: Settings): Promise<void> {
+  const plan = await billPaymentPlan(db, today, settings);
   const statements: D1PreparedStatement[] = [];
   for (const match of plan.paid) {
     const tx = plan.txs.get(match.txId);
@@ -622,14 +698,14 @@ async function markPaidFromBank(db: D1Database, today: string): Promise<void> {
       ),
     );
   }
-  await runBatch(db, statements);
+  await runChunked(db, statements);
 }
 
 export async function dispatchAlerts(env: AppEnv, reason: "sync" | "afternoon" | "morning"): Promise<void> {
   const settings = await loadSettings(env.DB);
   const today = todayIn(settings.timezone);
   const info = await balances(env.DB, settings);
-  const occurrences = await forecastEvents(env.DB, today, settings.forecastDays);
+  const occurrences = await forecastEvents(env.DB, today, settings.forecastDays, settings);
   const summaries: { id: string; label: string; lowestCents: number; moveCents: number; kind: ReturnType<typeof shortfallKind>; billName: string | null; billAmount: number | null; balance: number; asOf: string | null; draft: string }[] = [];
   for (const account of info.accounts) {
     if (account.kind !== "on_budget") continue;

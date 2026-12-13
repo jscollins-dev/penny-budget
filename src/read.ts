@@ -1,7 +1,20 @@
 import { addDays, daysBetween, zonedParts } from "./domain/dates";
 import { categoryAvailable, coverSuggestions, isEditableMonth, readyToAssign, type CategoryMath } from "./domain/money";
 import { planTransfers, staleManualIds, uncoveredManualCents, workingBalanceCents, type LedgerTx } from "./domain/sync";
-import { matchBillPayments, projectBalance, shortfallCents, windowLowest, type AmountRule, type ForecastEvent, type PaymentMatch } from "./domain/forecast";
+import {
+  MAX_FLEX_DAYS,
+  lastDueDate,
+  matchBillPayments,
+  payWindowDays,
+  plannedDate,
+  projectBalance,
+  shortfallCents,
+  windowLowest,
+  type AmountRule,
+  type Certainty,
+  type ForecastEvent,
+  type PaymentMatch,
+} from "./domain/forecast";
 import { shortfallKind } from "./domain/alerts";
 import { formatMoney } from "./domain/cents";
 import { all, first } from "./db";
@@ -480,7 +493,7 @@ export interface ProjectionView {
 export async function projections(db: D1Database, today: string, dayCount: number): Promise<ProjectionView[]> {
   const settings = await loadSettings(db);
   const info = await balances(db, settings);
-  const rows = await forecastEvents(db, today, dayCount);
+  const rows = await forecastEvents(db, today, dayCount, settings);
   const views: ProjectionView[] = [];
   for (const account of info.accounts) {
     if (account.kind !== "on_budget") continue;
@@ -517,22 +530,35 @@ export interface BillPaymentPlan {
   occurrences: Map<string, { id: string; billId: string; date: string; amountCents: number }>;
 }
 
-/** Posted lines from the last 10 days against open bill occurrences. See matchBillPayments for the rules. */
-export async function billPaymentPlan(db: D1Database, today: string): Promise<BillPaymentPlan> {
+/** Posted lines from the recent past against open bill occurrences, by nominal date. See matchBillPayments for the rules. */
+export async function billPaymentPlan(db: D1Database, today: string, loaded?: Settings): Promise<BillPaymentPlan> {
+  const settings = loaded ?? (await loadSettings(db));
   const txs = await all<{ id: string; accountId: string; date: string; amountCents: number; payee: string }>(
     db,
     `SELECT id, account_id AS accountId, posted_on AS date, amount_cents AS amountCents, payee
      FROM transactions WHERE status = 'posted' AND posted_on >= ?`,
-    addDays(today, -10),
+    addDays(today, -(LATE_LOOKBACK_DAYS + MAX_FLEX_DAYS)),
   );
-  const bills = await all<{ id: string; name: string; accountId: string | null; payeePattern: string; direction: "outflow" | "income"; amountRule: AmountRule }>(
+  const billRows = await all<{
+    id: string;
+    name: string;
+    accountId: string | null;
+    payeePattern: string;
+    direction: "outflow" | "income";
+    amountRule: AmountRule;
+    certainty: Certainty;
+    flexDays: number;
+  }>(
     db,
-    `SELECT id, name, account_id AS accountId, payee_pattern AS payeePattern, direction, amount_rule AS amountRule
+    `SELECT id, name, account_id AS accountId, payee_pattern AS payeePattern, direction, amount_rule AS amountRule,
+            date_certainty AS certainty, flex_days AS flexDays
      FROM bills WHERE active = 1 AND payee_pattern != ''`,
   );
+  const bills = billRows.map((bill) => ({ ...bill, windowDays: payWindowDays(bill.certainty, bill.flexDays || settings.flexDays) }));
   const occurrences = await all<{ id: string; billId: string; date: string; amountCents: number }>(
     db,
-    "SELECT id, bill_id AS billId, occurs_on AS date, amount_cents AS amountCents FROM bill_occurrences WHERE status IN ('expected', 'late')",
+    `SELECT id, bill_id AS billId, nominal_on AS date, amount_cents AS amountCents FROM bill_occurrences
+     WHERE status IN ('expected', 'late') AND nominal_on IS NOT NULL`,
   );
   const used = await all<{ transaction_id: string }>(db, "SELECT transaction_id FROM bill_occurrences WHERE transaction_id IS NOT NULL");
   const plan = matchBillPayments({ txs, bills, occurrences, usedTxIds: new Set(used.map((row) => row.transaction_id)) });
@@ -548,43 +574,70 @@ export async function billPaymentPlan(db: D1Database, today: string): Promise<Bi
 export const LATE_LOOKBACK_DAYS = 7;
 
 /**
- * The bill events for a projection from `today`. Occurrences dated today and later appear on their
- * own day. An occurrence that is `late` (its day has passed and no bank line marked it paid) from
- * the last LATE_LOOKBACK_DAYS days is moved onto today, so an autopay bill that has not cleared yet
- * still counts against the balance. Only bills with a payee pattern take part: without one Penny
- * cannot see the payment, and a bill that was paid would be counted twice. Skip the occurrence on
- * Bills to drop it from the forecast. Late income is never counted: a paycheck that has not
- * arrived must not hide a shortfall.
+ * The bill events for a projection from `today`. Occurrences are stored by nominal date; the date an
+ * event is planned on is worked out here (plannedDate): an "about" outflow early but never before
+ * today, "about" income late.
+ * - An occurrence still on time appears on its planned day.
+ * - An outflow whose day has passed without a bank line marking it paid (late) from the last
+ *   LATE_LOOKBACK_DAYS days is put on today, so an autopay bill that has not cleared yet still
+ *   counts against the balance. Only bills with a payee pattern take part: without one Penny cannot
+ *   see the payment, and a bill that was paid would be counted twice. Skip the occurrence on Bills
+ *   to drop it from the forecast.
+ * - Late income is never counted: a paycheck that has not arrived must not hide a shortfall.
  */
-export async function forecastEvents(db: D1Database, today: string, dayCount: number): Promise<(ForecastEvent & { accountId: string | null })[]> {
+export async function forecastEvents(
+  db: D1Database,
+  today: string,
+  dayCount: number,
+  loaded?: Settings,
+): Promise<(ForecastEvent & { accountId: string | null })[]> {
+  const settings = loaded ?? (await loadSettings(db));
+  const end = addDays(today, dayCount - 1);
   const rows = await all<{
-    occurs_on: string;
+    nominal_on: string;
     amount_cents: number;
     status: ForecastEvent["status"];
     name: string;
     direction: "outflow" | "income";
     account_id: string | null;
+    date_certainty: Certainty;
+    flex_days: number;
+    payee_pattern: string;
+    active: number;
   }>(
     db,
-    `SELECT o.occurs_on, o.amount_cents, o.status, b.name, b.direction, b.account_id
+    `SELECT o.nominal_on, o.amount_cents, o.status, b.name, b.direction, b.account_id, b.date_certainty, b.flex_days,
+            b.payee_pattern, b.active
      FROM bill_occurrences o JOIN bills b ON b.id = o.bill_id
-     WHERE (o.occurs_on >= ? AND o.occurs_on <= ?)
-        OR (o.status = 'late' AND o.occurs_on >= ? AND o.occurs_on < ? AND b.payee_pattern != '' AND b.active = 1
-            AND b.direction = 'outflow')
-     ORDER BY o.occurs_on`,
-    today,
-    addDays(today, dayCount - 1),
-    addDays(today, -LATE_LOOKBACK_DAYS),
-    today,
+     WHERE o.nominal_on >= ? AND o.nominal_on <= ?
+     ORDER BY o.nominal_on`,
+    addDays(today, -Math.max(LATE_LOOKBACK_DAYS, MAX_FLEX_DAYS)),
+    addDays(end, MAX_FLEX_DAYS),
   );
-  return rows.map((row) => ({
-    date: row.occurs_on < today ? today : row.occurs_on,
-    name: row.name,
-    amountCents: row.amount_cents,
-    direction: row.direction,
-    status: row.status,
-    accountId: row.account_id,
-  }));
+  const events: (ForecastEvent & { accountId: string | null })[] = [];
+  for (const row of rows) {
+    const flex = row.flex_days || settings.flexDays;
+    const planned = plannedDate(row.nominal_on, row.direction, row.date_certainty, flex, today);
+    const onTime = lastDueDate(row.nominal_on, row.direction, row.date_certainty, flex) >= today;
+    const open = row.status === "expected" || row.status === "late";
+    let date: string | null = null;
+    let status = row.status;
+    if (onTime) {
+      if (planned >= today && planned <= end) date = planned;
+    } else if (
+      open &&
+      row.direction === "outflow" &&
+      row.nominal_on >= addDays(today, -LATE_LOOKBACK_DAYS) &&
+      row.payee_pattern !== "" &&
+      row.active === 1
+    ) {
+      date = today;
+      status = "late";
+    }
+    if (date === null) continue;
+    events.push({ date, name: row.name, amountCents: row.amount_cents, direction: row.direction, status, accountId: row.account_id });
+  }
+  return events.sort((a, b) => a.date.localeCompare(b.date));
 }
 
 export function todayIn(timeZone: string, now = new Date()): string {
