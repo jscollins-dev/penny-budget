@@ -12,7 +12,7 @@ import {
   type ForecastEvent,
 } from "./domain/forecast";
 import { canRequestSimpleFin, planSync, planTransfers, shouldRunScheduledSync, syncStartUnix, type BankRow, type LedgerTx } from "./domain/sync";
-import { all, exec, first, nid, nowIso } from "./db";
+import { all, exec, first, nid, nowIso, runBatch, stmt } from "./db";
 import type { AppEnv } from "./env";
 import { log } from "./log";
 import { balances, todayIn, type AccountRow } from "./read";
@@ -238,11 +238,22 @@ async function applyFeed(env: AppEnv, accounts: SfAccount[], settings: Settings,
   const db = env.DB;
   const today = todayIn(settings.timezone);
   const windowStart = unixToZonedDate(startUnix, settings.timezone);
-  let created = 0;
-  const freshIds: string[] = [];
+  // Reads and planning come first. Every write for every account then goes to D1 in one batch,
+  // so a failure part way through a pull leaves the ledger as it was.
+  const keepRows = await all<{ manual_id: string; simplefin_id: string }>(
+    db,
+    "SELECT manual_id, simplefin_id FROM match_decisions",
+  );
+  const keepBoth = new Set(keepRows.map((row) => `${row.manual_id}|${row.simplefin_id}`));
+  const statements: D1PreparedStatement[] = [];
+  const inserted: { id: string; index: number; payee: string; status: string }[] = [];
+  const claimed = new Set<string>();
+  const seenFeeds = new Set<string>();
   for (const account of accounts) {
     if (!account.id || !account.name) continue;
-    const accountId = await upsertFeedAccount(db, account);
+    if (seenFeeds.has(account.id)) continue;
+    seenFeeds.add(account.id);
+    const accountId = await planFeedAccount(db, account, claimed, statements);
     const existing = await all<LedgerTx & { memo?: string }>(
       db,
       `SELECT id, account_id AS accountId, posted_on AS date, amount_cents AS amountCents, payee, category_id AS categoryId,
@@ -265,10 +276,6 @@ async function applyFeed(env: AppEnv, accounts: SfAccount[], settings: Settings,
         pending: tx.pending === true,
       });
     }
-    const keepRows = await all<{ manual_id: string; simplefin_id: string }>(
-      db,
-      "SELECT manual_id, simplefin_id FROM match_decisions",
-    );
     const plan = planSync({
       existing: existing.map((row) => ({ ...row, categoryId: row.categoryId })),
       incoming,
@@ -276,127 +283,153 @@ async function applyFeed(env: AppEnv, accounts: SfAccount[], settings: Settings,
       matchWindowDays: settings.matchWindowDays,
       pendingLinkDays: settings.pendingLinkDays,
       windowStart,
-      keepBoth: new Set(keepRows.map((row) => `${row.manual_id}|${row.simplefin_id}`)),
+      keepBoth,
     });
     for (const row of plan.inserts) {
       const id = nid();
       const stamp = nowIso();
-      const changes = await exec(
-        db,
-        `INSERT OR IGNORE INTO transactions
-          (id, account_id, posted_on, amount_cents, payee, memo, category_id, status, source, simplefin_id, created_at, updated_at)
-         VALUES (?, ?, ?, ?, ?, '', NULL, ?, 'bank', ?, ?, ?)`,
-        id,
-        row.accountId,
-        row.date,
-        row.amountCents,
-        row.payee,
-        row.status,
-        row.simplefinId,
-        stamp,
-        stamp,
+      inserted.push({ id, index: statements.length, payee: row.payee, status: row.status });
+      statements.push(
+        stmt(
+          db,
+          `INSERT OR IGNORE INTO transactions
+            (id, account_id, posted_on, amount_cents, payee, memo, category_id, status, source, simplefin_id, created_at, updated_at)
+           VALUES (?, ?, ?, ?, ?, '', NULL, ?, 'bank', ?, ?, ?)`,
+          id,
+          row.accountId,
+          row.date,
+          row.amountCents,
+          row.payee,
+          row.status,
+          row.simplefinId,
+          stamp,
+          stamp,
+        ),
       );
-      if (changes) {
-        created += 1;
-        freshIds.push(id);
-        if (row.status === "posted" && isReturnOrFee(row.payee)) {
-          await raise(env, {
-            kind: "returned_payment",
-            key: `return|${today}|${id}`,
-            amount: 0,
-            accountId: null,
-            body: `A bank line looks like a returned payment or a fee (${row.payee.slice(0, 80)}).`,
-            push: "A bank line looks like a returned payment or a fee.",
-            ttl: 43_200,
-          });
-        }
-      }
     }
     for (const patch of plan.patches) {
       const sets: string[] = [];
       const binds: (string | number | null)[] = [];
       for (const [key, value] of Object.entries(patch.set)) {
-        const column = key === "simplefinId" ? "simplefin_id" : key === "amountCents" ? "amount_cents" : key === "date" ? "posted_on" : key;
+        const column = PATCH_COLUMNS[key];
+        if (!column) continue;
         sets.push(`${column} = ?`);
         binds.push(value ?? null);
       }
       if (sets.length) {
         sets.push("updated_at = ?");
         binds.push(nowIso(), patch.id);
-        await exec(db, `UPDATE transactions SET ${sets.join(", ")} WHERE id = ?`, ...binds);
+        statements.push(stmt(db, `UPDATE transactions SET ${sets.join(", ")} WHERE id = ?`, ...binds));
       }
     }
     for (const id of plan.droppedIds) {
-      await exec(db, "UPDATE transactions SET status = 'dropped', updated_at = ? WHERE id = ?", nowIso(), id);
+      statements.push(stmt(db, "UPDATE transactions SET status = 'dropped', updated_at = ? WHERE id = ?", nowIso(), id));
     }
-    await exec(db, "DELETE FROM staged_bank WHERE account_id = ?", accountId);
+    statements.push(stmt(db, "DELETE FROM staged_bank WHERE account_id = ?", accountId));
     for (const row of plan.staged) {
-      await exec(
-        db,
-        "INSERT INTO staged_bank (id, account_id, simplefin_id, posted_on, amount_cents, payee, first_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        nid(),
-        row.accountId,
-        row.simplefinId,
-        row.date,
-        row.amountCents,
-        row.payee,
-        nowIso(),
+      statements.push(
+        stmt(
+          db,
+          "INSERT INTO staged_bank (id, account_id, simplefin_id, posted_on, amount_cents, payee, first_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          nid(),
+          row.accountId,
+          row.simplefinId,
+          row.date,
+          row.amountCents,
+          row.payee,
+          nowIso(),
+        ),
       );
+    }
+  }
+  const changes = await runBatch(db, statements);
+  let created = 0;
+  const freshIds: string[] = [];
+  for (const row of inserted) {
+    if (!changes[row.index]) continue;
+    created += 1;
+    freshIds.push(row.id);
+    if (row.status === "posted" && isReturnOrFee(row.payee)) {
+      await raise(env, {
+        kind: "returned_payment",
+        key: `return|${today}|${row.id}`,
+        amount: 0,
+        accountId: null,
+        body: `A bank line looks like a returned payment or a fee (${row.payee.slice(0, 80)}).`,
+        push: "A bank line looks like a returned payment or a fee.",
+        ttl: 43_200,
+      });
     }
   }
   await linkFreshTransfers(db, freshIds);
   return created;
 }
 
-async function upsertFeedAccount(db: D1Database, account: SfAccount): Promise<string> {
+const PATCH_COLUMNS: Record<string, string> = {
+  status: "status",
+  date: "posted_on",
+  payee: "payee",
+  simplefinId: "simplefin_id",
+  amountCents: "amount_cents",
+};
+
+/** Finds or plans the Penny account for one feed account. Writes are added to `statements`, not run. */
+async function planFeedAccount(db: D1Database, account: SfAccount, claimed: Set<string>, statements: D1PreparedStatement[]): Promise<string> {
   const balance = parseMoney(account.balance ?? "0") ?? 0;
   const available = account["available-balance"] ? parseMoney(account["available-balance"] ?? "") : null;
   const balanceAt = account["balance-date"] ? new Date(account["balance-date"] * 1000).toISOString() : nowIso();
   const existing = await first<{ id: string }>(db, "SELECT id FROM accounts WHERE simplefin_id = ?", account.id ?? "");
   if (existing) {
-    await exec(
-      db,
-      "UPDATE accounts SET balance_cents = ?, available_cents = ?, balance_at = ?, last_sync_at = ? WHERE id = ?",
-      balance,
-      available,
-      balanceAt,
-      nowIso(),
-      existing.id,
+    claimed.add(existing.id);
+    statements.push(
+      stmt(
+        db,
+        "UPDATE accounts SET balance_cents = ?, available_cents = ?, balance_at = ?, last_sync_at = ? WHERE id = ?",
+        balance,
+        available,
+        balanceAt,
+        nowIso(),
+        existing.id,
+      ),
     );
     return existing.id;
   }
-  const named = await all<{ id: string }>(
-    db,
-    "SELECT id FROM accounts WHERE simplefin_id IS NULL AND lower(name) = lower(?)",
-    account.name ?? "",
-  );
+  const named = (
+    await all<{ id: string }>(db, "SELECT id FROM accounts WHERE simplefin_id IS NULL AND lower(name) = lower(?)", account.name ?? "")
+  ).filter((row) => !claimed.has(row.id));
   if (named.length === 1) {
-    await exec(
+    claimed.add(named[0].id);
+    statements.push(
+      stmt(
+        db,
+        "UPDATE accounts SET simplefin_id = ?, source = 'simplefin', balance_cents = ?, available_cents = ?, balance_at = ?, last_sync_at = ? WHERE id = ?",
+        account.id ?? "",
+        balance,
+        available,
+        balanceAt,
+        nowIso(),
+        named[0].id,
+      ),
+    );
+    return named[0].id;
+  }
+  const id = nid();
+  claimed.add(id);
+  statements.push(
+    stmt(
       db,
-      "UPDATE accounts SET simplefin_id = ?, source = 'simplefin', balance_cents = ?, available_cents = ?, balance_at = ?, last_sync_at = ? WHERE id = ?",
+      `INSERT INTO accounts (id, name, label, owner_name, kind, source, simplefin_id, balance_cents, available_cents, balance_at, last_sync_at, hidden, created_at)
+       VALUES (?, ?, ?, '', 'on_budget', 'simplefin', ?, ?, ?, ?, ?, 0, ?)`,
+      id,
+      account.name ?? "Account",
+      (account.name ?? "Account").slice(0, 40),
       account.id ?? "",
       balance,
       available,
       balanceAt,
       nowIso(),
-      named[0].id,
-    );
-    return named[0].id;
-  }
-  const id = nid();
-  await exec(
-    db,
-    `INSERT INTO accounts (id, name, label, owner_name, kind, source, simplefin_id, balance_cents, available_cents, balance_at, last_sync_at, hidden, created_at)
-     VALUES (?, ?, ?, '', 'on_budget', 'simplefin', ?, ?, ?, ?, ?, 0, ?)`,
-    id,
-    account.name ?? "Account",
-    (account.name ?? "Account").slice(0, 40),
-    account.id ?? "",
-    balance,
-    available,
-    balanceAt,
-    nowIso(),
-    nowIso(),
+      nowIso(),
+    ),
   );
   return id;
 }
@@ -418,14 +451,16 @@ async function linkFreshTransfers(db: D1Database, freshIds: string[]): Promise<v
      FROM transactions WHERE status IN ('pending', 'posted') AND category_id IS NULL`,
   );
   const plan = planTransfers({ freshIds, pool, onBudget, linked, windowDays: 3 });
+  const statements: D1PreparedStatement[] = [];
   for (const [left, right] of plan.auto) {
     const a = pool.find((row) => row.id === left);
     const b = pool.find((row) => row.id === right);
     if (!a || !b) continue;
     const outflow = a.amountCents < 0 ? a.id : b.id;
     const inflow = a.amountCents < 0 ? b.id : a.id;
-    await exec(db, "INSERT INTO transfers (id, outflow_id, inflow_id, created_at) VALUES (?, ?, ?, ?)", nid(), outflow, inflow, nowIso());
+    statements.push(stmt(db, "INSERT INTO transfers (id, outflow_id, inflow_id, created_at) VALUES (?, ?, ?, ?)", nid(), outflow, inflow, nowIso()));
   }
+  await runBatch(db, statements);
 }
 
 export async function rebuildForecast(db: D1Database): Promise<void> {

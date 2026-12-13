@@ -1,11 +1,16 @@
-import { all, exec, first, nid, nowIso } from "./db";
+import { all, first, nid, nowIso, runBatch, stmt } from "./db";
 import { isEditableMonth } from "./domain/money";
 import { computeBudget } from "./read";
 import { loadSettings } from "./settings";
 
 export type Op = { ok: true } | { ok: false; error: string };
 
-async function audit(
+/**
+ * Every function here runs its validation reads first, then sends all of its
+ * writes, including the audit row, to D1 in one batch. D1 runs a batch as one
+ * transaction, so a failure part way leaves nothing half-written.
+ */
+function auditStmt(
   db: D1Database,
   actor: string,
   action: string,
@@ -13,8 +18,8 @@ async function audit(
   entityId: string | null,
   before: unknown,
   after: unknown,
-): Promise<void> {
-  await exec(
+): D1PreparedStatement {
+  return stmt(
     db,
     "INSERT INTO audit_log (id, at, actor, action, entity, entity_id, before_json, after_json) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
     nid(),
@@ -36,6 +41,17 @@ function dateOk(date: string): boolean {
   return /^\d{4}-\d{2}-\d{2}$/.test(date);
 }
 
+function assignStmt(db: D1Database, categoryId: string, month: string, assignedCents: number): D1PreparedStatement {
+  return stmt(
+    db,
+    `INSERT INTO monthly_assignments (category_id, month, assigned_cents) VALUES (?, ?, ?)
+     ON CONFLICT(category_id, month) DO UPDATE SET assigned_cents = excluded.assigned_cents`,
+    categoryId,
+    month,
+    assignedCents,
+  );
+}
+
 export async function setAssignment(
   db: D1Database,
   actor: string,
@@ -53,15 +69,10 @@ export async function setAssignment(
     categoryId,
     month,
   );
-  await exec(
-    db,
-    `INSERT INTO monthly_assignments (category_id, month, assigned_cents) VALUES (?, ?, ?)
-     ON CONFLICT(category_id, month) DO UPDATE SET assigned_cents = excluded.assigned_cents`,
-    categoryId,
-    month,
-    assignedCents,
-  );
-  await audit(db, actor, "assign", "category", categoryId, before, { month, assignedCents });
+  await runBatch(db, [
+    assignStmt(db, categoryId, month, assignedCents),
+    auditStmt(db, actor, "assign", "category", categoryId, before, { month, assignedCents }),
+  ]);
   return { ok: true };
 }
 
@@ -85,9 +96,13 @@ export async function moveMoney(
   if (from.availableCents < amountCents) return { ok: false, error: "not_enough" };
   const fromAssigned = from.assignedCents - amountCents;
   const toAssigned = to.assignedCents + amountCents;
-  await setAssignment(db, actor, fromId, month, fromAssigned, today);
-  await setAssignment(db, actor, toId, month, toAssigned, today);
-  await audit(db, actor, "move", "category", fromId, { toId, month }, { amountCents });
+  await runBatch(db, [
+    assignStmt(db, fromId, month, fromAssigned),
+    assignStmt(db, toId, month, toAssigned),
+    auditStmt(db, actor, "assign", "category", fromId, { assigned_cents: from.assignedCents }, { month, assignedCents: fromAssigned }),
+    auditStmt(db, actor, "assign", "category", toId, { assigned_cents: to.assignedCents }, { month, assignedCents: toAssigned }),
+    auditStmt(db, actor, "move", "category", fromId, { toId, month }, { amountCents }),
+  ]);
   return { ok: true };
 }
 
@@ -96,8 +111,10 @@ export async function createGroup(db: D1Database, actor: string, name: string): 
   if (!trimmed) return { ok: false, error: "bad_name" };
   const row = await first<{ n: number }>(db, "SELECT COALESCE(MAX(sort_order), 0) AS n FROM category_groups");
   const id = nid();
-  await exec(db, "INSERT INTO category_groups (id, name, sort_order, hidden) VALUES (?, ?, ?, 0)", id, trimmed, (row?.n ?? 0) + 1);
-  await audit(db, actor, "create", "category_group", id, null, { name: trimmed });
+  await runBatch(db, [
+    stmt(db, "INSERT INTO category_groups (id, name, sort_order, hidden) VALUES (?, ?, ?, 0)", id, trimmed, (row?.n ?? 0) + 1),
+    auditStmt(db, actor, "create", "category_group", id, null, { name: trimmed }),
+  ]);
   return { ok: true };
 }
 
@@ -108,16 +125,18 @@ export async function createCategory(db: D1Database, actor: string, groupId: str
   if (!group) return { ok: false, error: "not_found" };
   const row = await first<{ n: number }>(db, "SELECT COALESCE(MAX(sort_order), 0) AS n FROM categories WHERE group_id = ?", groupId);
   const id = nid();
-  await exec(
-    db,
-    "INSERT INTO categories (id, group_id, name, sort_order, hidden, target_note, created_at) VALUES (?, ?, ?, ?, 0, '', ?)",
-    id,
-    groupId,
-    trimmed,
-    (row?.n ?? 0) + 1,
-    nowIso(),
-  );
-  await audit(db, actor, "create", "category", id, null, { name: trimmed, groupId });
+  await runBatch(db, [
+    stmt(
+      db,
+      "INSERT INTO categories (id, group_id, name, sort_order, hidden, target_note, created_at) VALUES (?, ?, ?, ?, 0, '', ?)",
+      id,
+      groupId,
+      trimmed,
+      (row?.n ?? 0) + 1,
+      nowIso(),
+    ),
+    auditStmt(db, actor, "create", "category", id, null, { name: trimmed, groupId }),
+  ]);
   return { ok: true };
 }
 
@@ -128,18 +147,20 @@ export async function createAccount(
 ): Promise<Op> {
   if (!input.name.trim() || !input.label.trim()) return { ok: false, error: "bad_name" };
   const id = nid();
-  await exec(
-    db,
-    `INSERT INTO accounts (id, name, label, owner_name, kind, source, balance_cents, hidden, created_at)
-     VALUES (?, ?, ?, ?, ?, 'manual', 0, 0, ?)`,
-    id,
-    input.name.trim(),
-    input.label.trim(),
-    input.ownerName.trim(),
-    input.kind,
-    nowIso(),
-  );
-  await audit(db, actor, "create", "account", id, null, { name: input.name.trim(), kind: input.kind });
+  await runBatch(db, [
+    stmt(
+      db,
+      `INSERT INTO accounts (id, name, label, owner_name, kind, source, balance_cents, hidden, created_at)
+       VALUES (?, ?, ?, ?, ?, 'manual', 0, 0, ?)`,
+      id,
+      input.name.trim(),
+      input.label.trim(),
+      input.ownerName.trim(),
+      input.kind,
+      nowIso(),
+    ),
+    auditStmt(db, actor, "create", "account", id, null, { name: input.name.trim(), kind: input.kind }),
+  ]);
   return { ok: true };
 }
 
@@ -153,19 +174,21 @@ export async function updateAccount(
   if (!current) return { ok: false, error: "not_found" };
   const simplefinId = input.simplefinId.trim();
   const source = simplefinId ? "simplefin" : "manual";
-  await exec(
-    db,
-    `UPDATE accounts SET name = ?, label = ?, owner_name = ?, kind = ?, simplefin_id = ?, source = ?, hidden = ? WHERE id = ?`,
-    input.name.trim(),
-    input.label.trim(),
-    input.ownerName.trim(),
-    input.kind,
-    simplefinId || null,
-    source,
-    input.hidden ? 1 : 0,
-    id,
-  );
-  await audit(db, actor, "update", "account", id, null, { kind: input.kind, source });
+  await runBatch(db, [
+    stmt(
+      db,
+      `UPDATE accounts SET name = ?, label = ?, owner_name = ?, kind = ?, simplefin_id = ?, source = ?, hidden = ? WHERE id = ?`,
+      input.name.trim(),
+      input.label.trim(),
+      input.ownerName.trim(),
+      input.kind,
+      simplefinId || null,
+      source,
+      input.hidden ? 1 : 0,
+      id,
+    ),
+    auditStmt(db, actor, "update", "account", id, null, { kind: input.kind, source }),
+  ]);
   return { ok: true };
 }
 
@@ -182,19 +205,21 @@ export async function adjustBalance(db: D1Database, actor: string, accountId: st
   if (delta === 0) return { ok: true };
   const id = nid();
   const stamp = nowIso();
-  await exec(
-    db,
-    `INSERT INTO transactions (id, account_id, posted_on, amount_cents, payee, memo, category_id, status, source, created_at, updated_at)
-     VALUES (?, ?, ?, ?, 'Balance adjustment', '', NULL, 'posted', 'adjustment', ?, ?)`,
-    id,
-    accountId,
-    today,
-    delta,
-    stamp,
-    stamp,
-  );
-  await exec(db, "UPDATE accounts SET balance_cents = ? WHERE id = ?", nextCents, accountId);
-  await audit(db, actor, "adjust_balance", "account", accountId, { previous: row?.cents ?? 0 }, { nextCents });
+  await runBatch(db, [
+    stmt(
+      db,
+      `INSERT INTO transactions (id, account_id, posted_on, amount_cents, payee, memo, category_id, status, source, created_at, updated_at)
+       VALUES (?, ?, ?, ?, 'Balance adjustment', '', NULL, 'posted', 'adjustment', ?, ?)`,
+      id,
+      accountId,
+      today,
+      delta,
+      stamp,
+      stamp,
+    ),
+    stmt(db, "UPDATE accounts SET balance_cents = ? WHERE id = ?", nextCents, accountId),
+    auditStmt(db, actor, "adjust_balance", "account", accountId, { previous: row?.cents ?? 0 }, { nextCents }),
+  ]);
   return { ok: true };
 }
 
@@ -207,26 +232,28 @@ export async function linkAccounts(db: D1Database, actor: string, feedAccountId:
   );
   const target = await first<{ id: string }>(db, "SELECT id FROM accounts WHERE id = ?", targetId);
   if (!feed?.simplefin_id || !target) return { ok: false, error: "not_found" };
-  await exec(db, "UPDATE accounts SET simplefin_id = NULL WHERE id = ?", feedAccountId);
-  await exec(
-    db,
-    `UPDATE accounts SET simplefin_id = ?, source = 'simplefin', available_cents = ?, balance_cents = ?, balance_at = ? WHERE id = ?`,
-    feed.simplefin_id,
-    feed.available_cents,
-    feed.balance_cents,
-    feed.balance_at,
-    targetId,
-  );
-  await exec(
-    db,
-    `UPDATE transactions SET account_id = ? WHERE account_id = ? AND simplefin_id IS NOT NULL
-     AND simplefin_id NOT IN (SELECT simplefin_id FROM transactions WHERE account_id = ? AND simplefin_id IS NOT NULL)`,
-    targetId,
-    feedAccountId,
-    targetId,
-  );
-  await exec(db, "UPDATE accounts SET hidden = 1, source = 'manual' WHERE id = ?", feedAccountId);
-  await audit(db, actor, "link", "account", targetId, { feedAccountId }, { simplefin: true });
+  await runBatch(db, [
+    stmt(db, "UPDATE accounts SET simplefin_id = NULL WHERE id = ?", feedAccountId),
+    stmt(
+      db,
+      `UPDATE accounts SET simplefin_id = ?, source = 'simplefin', available_cents = ?, balance_cents = ?, balance_at = ? WHERE id = ?`,
+      feed.simplefin_id,
+      feed.available_cents,
+      feed.balance_cents,
+      feed.balance_at,
+      targetId,
+    ),
+    stmt(
+      db,
+      `UPDATE transactions SET account_id = ? WHERE account_id = ? AND simplefin_id IS NOT NULL
+       AND simplefin_id NOT IN (SELECT simplefin_id FROM transactions WHERE account_id = ? AND simplefin_id IS NOT NULL)`,
+      targetId,
+      feedAccountId,
+      targetId,
+    ),
+    stmt(db, "UPDATE accounts SET hidden = 1, source = 'manual' WHERE id = ?", feedAccountId),
+    auditStmt(db, actor, "link", "account", targetId, { feedAccountId }, { simplefin: true }),
+  ]);
   return { ok: true };
 }
 
@@ -245,22 +272,24 @@ export async function createTransaction(
   const id = nid();
   const stamp = nowIso();
   const status = account.source === "manual" ? "posted" : "pending";
-  await exec(
-    db,
-    `INSERT INTO transactions (id, account_id, posted_on, amount_cents, payee, memo, category_id, status, source, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?)`,
-    id,
-    input.accountId,
-    input.date,
-    input.amountCents,
-    input.payee.trim(),
-    input.memo.trim(),
-    input.categoryId,
-    status,
-    stamp,
-    stamp,
-  );
-  await audit(db, actor, "create", "transaction", id, null, { status, accountId: input.accountId });
+  await runBatch(db, [
+    stmt(
+      db,
+      `INSERT INTO transactions (id, account_id, posted_on, amount_cents, payee, memo, category_id, status, source, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'manual', ?, ?)`,
+      id,
+      input.accountId,
+      input.date,
+      input.amountCents,
+      input.payee.trim(),
+      input.memo.trim(),
+      input.categoryId,
+      status,
+      stamp,
+      stamp,
+    ),
+    auditStmt(db, actor, "create", "transaction", id, null, { status, accountId: input.accountId }),
+  ]);
   return { ok: true };
 }
 
@@ -271,17 +300,21 @@ export async function categorize(db: D1Database, actor: string, id: string, cate
     const category = await first(db, "SELECT id FROM categories WHERE id = ?", categoryId);
     if (!category) return { ok: false, error: "not_found" };
   }
-  await exec(db, "UPDATE transactions SET category_id = ?, updated_at = ? WHERE id = ?", categoryId, nowIso(), id);
-  await audit(db, actor, "categorize", "transaction", id, { categoryId: tx.category_id }, { categoryId });
+  await runBatch(db, [
+    stmt(db, "UPDATE transactions SET category_id = ?, updated_at = ? WHERE id = ?", categoryId, nowIso(), id),
+    auditStmt(db, actor, "categorize", "transaction", id, { categoryId: tx.category_id }, { categoryId }),
+  ]);
   return { ok: true };
 }
 
 export async function deleteManual(db: D1Database, actor: string, id: string): Promise<Op> {
   const tx = await first<{ source: string; status: string }>(db, "SELECT source, status FROM transactions WHERE id = ?", id);
   if (!tx || tx.source !== "manual" || tx.status !== "pending") return { ok: false, error: "not_found" };
-  await exec(db, "DELETE FROM transfers WHERE outflow_id = ? OR inflow_id = ?", id, id);
-  await exec(db, "DELETE FROM transactions WHERE id = ?", id);
-  await audit(db, actor, "delete", "transaction", id, null, null);
+  await runBatch(db, [
+    stmt(db, "DELETE FROM transfers WHERE outflow_id = ? OR inflow_id = ?", id, id),
+    stmt(db, "DELETE FROM transactions WHERE id = ?", id),
+    auditStmt(db, actor, "delete", "transaction", id, null, null),
+  ]);
   return { ok: true };
 }
 
@@ -303,36 +336,14 @@ export async function createTransfer(
   const inId = nid();
   const outStatus = from.source === "manual" ? "posted" : "pending";
   const inStatus = to.source === "manual" ? "posted" : "pending";
-  await exec(
-    db,
-    `INSERT INTO transactions (id, account_id, posted_on, amount_cents, payee, memo, category_id, status, source, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, '', ?, ?, 'manual', ?, ?)`,
-    outId,
-    input.fromId,
-    input.date,
-    -input.amountCents,
-    input.payee.trim() || "Transfer",
-    categoryOnOut,
-    outStatus,
-    stamp,
-    stamp,
-  );
-  await exec(
-    db,
-    `INSERT INTO transactions (id, account_id, posted_on, amount_cents, payee, memo, category_id, status, source, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, '', ?, ?, 'manual', ?, ?)`,
-    inId,
-    input.toId,
-    input.date,
-    input.amountCents,
-    input.payee.trim() || "Transfer",
-    categoryOnIn,
-    inStatus,
-    stamp,
-    stamp,
-  );
-  await exec(db, "INSERT INTO transfers (id, outflow_id, inflow_id, created_at) VALUES (?, ?, ?, ?)", nid(), outId, inId, stamp);
-  await audit(db, actor, "transfer", "transfer", outId, null, { inflow: inId });
+  const insertLine = `INSERT INTO transactions (id, account_id, posted_on, amount_cents, payee, memo, category_id, status, source, created_at, updated_at)
+     VALUES (?, ?, ?, ?, ?, '', ?, ?, 'manual', ?, ?)`;
+  await runBatch(db, [
+    stmt(db, insertLine, outId, input.fromId, input.date, -input.amountCents, input.payee.trim() || "Transfer", categoryOnOut, outStatus, stamp, stamp),
+    stmt(db, insertLine, inId, input.toId, input.date, input.amountCents, input.payee.trim() || "Transfer", categoryOnIn, inStatus, stamp, stamp),
+    stmt(db, "INSERT INTO transfers (id, outflow_id, inflow_id, created_at) VALUES (?, ?, ?, ?)", nid(), outId, inId, stamp),
+    auditStmt(db, actor, "transfer", "transfer", outId, null, { inflow: inId }),
+  ]);
   return { ok: true };
 }
 
@@ -340,9 +351,12 @@ export async function linkTransfer(db: D1Database, actor: string, outflowId: str
   const out = await first<{ amount_cents: number }>(db, "SELECT amount_cents FROM transactions WHERE id = ?", outflowId);
   const inn = await first<{ amount_cents: number }>(db, "SELECT amount_cents FROM transactions WHERE id = ?", inflowId);
   if (!out || !inn || out.amount_cents !== -inn.amount_cents) return { ok: false, error: "not_found" };
-  await exec(db, "UPDATE transactions SET category_id = NULL, updated_at = ? WHERE id IN (?, ?)", nowIso(), outflowId, inflowId);
-  await exec(db, "INSERT INTO transfers (id, outflow_id, inflow_id, created_at) VALUES (?, ?, ?, ?)", nid(), outflowId, inflowId, nowIso());
-  await audit(db, actor, "link_transfer", "transfer", outflowId, null, { inflowId });
+  const stamp = nowIso();
+  await runBatch(db, [
+    stmt(db, "UPDATE transactions SET category_id = NULL, updated_at = ? WHERE id IN (?, ?)", stamp, outflowId, inflowId),
+    stmt(db, "INSERT INTO transfers (id, outflow_id, inflow_id, created_at) VALUES (?, ?, ?, ?)", nid(), outflowId, inflowId, stamp),
+    auditStmt(db, actor, "link_transfer", "transfer", outflowId, null, { inflowId }),
+  ]);
   return { ok: true };
 }
 
@@ -367,20 +381,18 @@ export interface BillInput {
 export async function createBill(db: D1Database, actor: string, input: BillInput): Promise<Op> {
   if (!input.name.trim() || input.amountCents < 0) return { ok: false, error: "bad_amount" };
   const id = nid();
-  await writeBill(db, id, input, true);
-  await audit(db, actor, "create", "bill", id, null, { name: input.name.trim() });
+  await runBatch(db, [billStmt(db, id, input, true), auditStmt(db, actor, "create", "bill", id, null, { name: input.name.trim() })]);
   return { ok: true };
 }
 
 export async function updateBill(db: D1Database, actor: string, id: string, input: BillInput): Promise<Op> {
   const current = await first(db, "SELECT id FROM bills WHERE id = ?", id);
   if (!current) return { ok: false, error: "not_found" };
-  await writeBill(db, id, input, false);
-  await audit(db, actor, "update", "bill", id, null, { name: input.name.trim() });
+  await runBatch(db, [billStmt(db, id, input, false), auditStmt(db, actor, "update", "bill", id, null, { name: input.name.trim() })]);
   return { ok: true };
 }
 
-async function writeBill(db: D1Database, id: string, input: BillInput, insert: boolean): Promise<void> {
+function billStmt(db: D1Database, id: string, input: BillInput, insert: boolean): D1PreparedStatement {
   const binds = [
     input.name.trim(),
     input.amountCents,
@@ -399,7 +411,7 @@ async function writeBill(db: D1Database, id: string, input: BillInput, insert: b
     input.active ? 1 : 0,
   ];
   if (insert) {
-    await exec(
+    return stmt(
       db,
       `INSERT INTO bills (
         id, name, amount_cents, amount_rule, schedule_kind, schedule_day, schedule_month, schedule_date,
@@ -409,9 +421,8 @@ async function writeBill(db: D1Database, id: string, input: BillInput, insert: b
       ...binds,
       nowIso(),
     );
-    return;
   }
-  await exec(
+  return stmt(
     db,
     `UPDATE bills SET name = ?, amount_cents = ?, amount_rule = ?, schedule_kind = ?, schedule_day = ?, schedule_month = ?,
       schedule_date = ?, direction = ?, account_id = ?, autopay = ?, payee_pattern = ?, category_id = ?, date_certainty = ?,
@@ -422,9 +433,12 @@ async function writeBill(db: D1Database, id: string, input: BillInput, insert: b
 }
 
 export async function skipOccurrence(db: D1Database, actor: string, id: string): Promise<Op> {
-  const changes = await exec(db, "UPDATE bill_occurrences SET status = 'skipped' WHERE id = ? AND status IN ('expected', 'late')", id);
-  if (!changes) return { ok: false, error: "not_found" };
-  await audit(db, actor, "skip", "bill_occurrence", id, null, { status: "skipped" });
+  const current = await first(db, "SELECT id FROM bill_occurrences WHERE id = ? AND status IN ('expected', 'late')", id);
+  if (!current) return { ok: false, error: "not_found" };
+  await runBatch(db, [
+    stmt(db, "UPDATE bill_occurrences SET status = 'skipped' WHERE id = ? AND status IN ('expected', 'late')", id),
+    auditStmt(db, actor, "skip", "bill_occurrence", id, null, { status: "skipped" }),
+  ]);
   return { ok: true };
 }
 
@@ -441,16 +455,18 @@ export async function matchStaged(db: D1Database, actor: string, manualId: strin
   );
   if (!staged || !manual || manual.source !== "manual" || manual.status !== "pending") return { ok: false, error: "not_found" };
   if (staged.account_id !== manual.account_id || staged.amount_cents !== manual.amount_cents) return { ok: false, error: "not_found" };
-  await exec(
-    db,
-    "UPDATE transactions SET status = 'posted', posted_on = ?, simplefin_id = ?, updated_at = ? WHERE id = ?",
-    staged.posted_on,
-    simplefinId,
-    nowIso(),
-    manualId,
-  );
-  await exec(db, "DELETE FROM staged_bank WHERE simplefin_id = ?", simplefinId);
-  await audit(db, actor, "match", "transaction", manualId, null, { simplefinId });
+  await runBatch(db, [
+    stmt(
+      db,
+      "UPDATE transactions SET status = 'posted', posted_on = ?, simplefin_id = ?, updated_at = ? WHERE id = ?",
+      staged.posted_on,
+      simplefinId,
+      nowIso(),
+      manualId,
+    ),
+    stmt(db, "DELETE FROM staged_bank WHERE simplefin_id = ?", simplefinId),
+    auditStmt(db, actor, "match", "transaction", manualId, null, { simplefinId }),
+  ]);
   return { ok: true };
 }
 
@@ -462,47 +478,54 @@ export async function keepBoth(db: D1Database, actor: string, manualId: string, 
   );
   if (!staged) return { ok: false, error: "not_found" };
   const stamp = nowIso();
-  await exec(
-    db,
-    `INSERT INTO transactions (id, account_id, posted_on, amount_cents, payee, memo, category_id, status, source, simplefin_id, created_at, updated_at)
-     VALUES (?, ?, ?, ?, ?, '', NULL, 'posted', 'bank', ?, ?, ?)`,
-    nid(),
-    staged.account_id,
-    staged.posted_on,
-    staged.amount_cents,
-    staged.payee,
-    simplefinId,
-    stamp,
-    stamp,
-  );
-  await exec(
-    db,
-    "INSERT INTO match_decisions (manual_id, simplefin_id, decision, created_at) VALUES (?, ?, 'keep_both', ?)",
-    manualId,
-    simplefinId,
-    stamp,
-  );
-  await exec(db, "DELETE FROM staged_bank WHERE simplefin_id = ?", simplefinId);
-  await audit(db, actor, "keep_both", "transaction", manualId, null, { simplefinId });
+  await runBatch(db, [
+    stmt(
+      db,
+      `INSERT INTO transactions (id, account_id, posted_on, amount_cents, payee, memo, category_id, status, source, simplefin_id, created_at, updated_at)
+       VALUES (?, ?, ?, ?, ?, '', NULL, 'posted', 'bank', ?, ?, ?)`,
+      nid(),
+      staged.account_id,
+      staged.posted_on,
+      staged.amount_cents,
+      staged.payee,
+      simplefinId,
+      stamp,
+      stamp,
+    ),
+    stmt(
+      db,
+      "INSERT INTO match_decisions (manual_id, simplefin_id, decision, created_at) VALUES (?, ?, 'keep_both', ?)",
+      manualId,
+      simplefinId,
+      stamp,
+    ),
+    stmt(db, "DELETE FROM staged_bank WHERE simplefin_id = ?", simplefinId),
+    auditStmt(db, actor, "keep_both", "transaction", manualId, null, { simplefinId }),
+  ]);
   return { ok: true };
 }
 
 export async function dismissReview(db: D1Database, actor: string, kind: string, targetId: string): Promise<Op> {
-  await exec(
-    db,
-    "INSERT INTO review_dismissals (target_id, kind, created_at) VALUES (?, ?, ?) ON CONFLICT(target_id, kind) DO NOTHING",
-    targetId,
-    kind,
-    nowIso(),
-  );
-  await audit(db, actor, "dismiss", "review", targetId, null, { kind });
+  await runBatch(db, [
+    stmt(
+      db,
+      "INSERT INTO review_dismissals (target_id, kind, created_at) VALUES (?, ?, ?) ON CONFLICT(target_id, kind) DO NOTHING",
+      targetId,
+      kind,
+      nowIso(),
+    ),
+    auditStmt(db, actor, "dismiss", "review", targetId, null, { kind }),
+  ]);
   return { ok: true };
 }
 
 export async function resolveAlert(db: D1Database, actor: string, id: string): Promise<Op> {
-  const changes = await exec(db, "UPDATE alerts SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL", nowIso(), id);
-  if (!changes) return { ok: false, error: "not_found" };
-  await audit(db, actor, "resolve", "alert", id, null, null);
+  const current = await first(db, "SELECT id FROM alerts WHERE id = ? AND resolved_at IS NULL", id);
+  if (!current) return { ok: false, error: "not_found" };
+  await runBatch(db, [
+    stmt(db, "UPDATE alerts SET resolved_at = ? WHERE id = ? AND resolved_at IS NULL", nowIso(), id),
+    auditStmt(db, actor, "resolve", "alert", id, null, null),
+  ]);
   return { ok: true };
 }
 
@@ -512,25 +535,30 @@ export async function saveSubscription(
   input: { endpoint: string; p256dh: string; auth: string; deviceLabel: string },
 ): Promise<Op> {
   if (!input.endpoint.startsWith("https://") || !input.p256dh || !input.auth) return { ok: false, error: "bad_subscription" };
-  await exec(
-    db,
-    `INSERT INTO push_subscriptions (id, endpoint, p256dh, auth, device_label, created_at) VALUES (?, ?, ?, ?, ?, ?)
-     ON CONFLICT(endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth, device_label = excluded.device_label`,
-    nid(),
-    input.endpoint,
-    input.p256dh,
-    input.auth,
-    input.deviceLabel.slice(0, 80),
-    nowIso(),
-  );
-  await audit(db, actor, "subscribe", "push", null, null, { device: input.deviceLabel.slice(0, 80) });
+  await runBatch(db, [
+    stmt(
+      db,
+      `INSERT INTO push_subscriptions (id, endpoint, p256dh, auth, device_label, created_at) VALUES (?, ?, ?, ?, ?, ?)
+       ON CONFLICT(endpoint) DO UPDATE SET p256dh = excluded.p256dh, auth = excluded.auth, device_label = excluded.device_label`,
+      nid(),
+      input.endpoint,
+      input.p256dh,
+      input.auth,
+      input.deviceLabel.slice(0, 80),
+      nowIso(),
+    ),
+    auditStmt(db, actor, "subscribe", "push", null, null, { device: input.deviceLabel.slice(0, 80) }),
+  ]);
   return { ok: true };
 }
 
 export async function deleteSubscription(db: D1Database, actor: string, id: string): Promise<Op> {
-  const changes = await exec(db, "DELETE FROM push_subscriptions WHERE id = ?", id);
-  if (!changes) return { ok: false, error: "not_found" };
-  await audit(db, actor, "unsubscribe", "push", id, null, null);
+  const current = await first(db, "SELECT id FROM push_subscriptions WHERE id = ?", id);
+  if (!current) return { ok: false, error: "not_found" };
+  await runBatch(db, [
+    stmt(db, "DELETE FROM push_subscriptions WHERE id = ?", id),
+    auditStmt(db, actor, "unsubscribe", "push", id, null, null),
+  ]);
   return { ok: true };
 }
 
@@ -564,77 +592,87 @@ export async function importYnab(
   const existing = await first<{ n: number }>(db, "SELECT COUNT(*) AS n FROM categories");
   if ((existing?.n ?? 0) > 0) return { ok: false, error: "already_imported" };
   const stamp = nowIso();
+  const statements: D1PreparedStatement[] = [];
   let groupOrder = 0;
   for (const group of input.groups) {
     const groupId = nid();
-    await exec(
-      db,
-      "INSERT INTO category_groups (id, name, sort_order, hidden) VALUES (?, ?, ?, ?)",
-      groupId,
-      group.name,
-      group.sort_order || ++groupOrder,
-      group.hidden ? 1 : 0,
+    statements.push(
+      stmt(
+        db,
+        "INSERT INTO category_groups (id, name, sort_order, hidden) VALUES (?, ?, ?, ?)",
+        groupId,
+        group.name,
+        group.sort_order || ++groupOrder,
+        group.hidden ? 1 : 0,
+      ),
     );
     for (const category of group.categories) {
       const categoryId = nid();
-      await exec(
-        db,
-        "INSERT INTO categories (id, group_id, name, sort_order, hidden, target_note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-        categoryId,
-        groupId,
-        category.name,
-        category.sort_order,
-        category.hidden ? 1 : 0,
-        category.target_note ?? "",
-        stamp,
-      );
-      await exec(
-        db,
-        "INSERT INTO opening_balances (category_id, available_cents, imported_assigned_cents) VALUES (?, ?, ?)",
-        categoryId,
-        category.available_cents,
-        category.assigned_cents,
-      );
-      await exec(
-        db,
-        "INSERT INTO monthly_assignments (category_id, month, assigned_cents) VALUES (?, ?, ?)",
-        categoryId,
-        input.month,
-        category.assigned_cents,
+      statements.push(
+        stmt(
+          db,
+          "INSERT INTO categories (id, group_id, name, sort_order, hidden, target_note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          categoryId,
+          groupId,
+          category.name,
+          category.sort_order,
+          category.hidden ? 1 : 0,
+          category.target_note ?? "",
+          stamp,
+        ),
+        stmt(
+          db,
+          "INSERT INTO opening_balances (category_id, available_cents, imported_assigned_cents) VALUES (?, ?, ?)",
+          categoryId,
+          category.available_cents,
+          category.assigned_cents,
+        ),
+        stmt(
+          db,
+          "INSERT INTO monthly_assignments (category_id, month, assigned_cents) VALUES (?, ?, ?)",
+          categoryId,
+          input.month,
+          category.assigned_cents,
+        ),
       );
     }
   }
   for (const account of input.accounts) {
     const accountId = nid();
-    await exec(
-      db,
-      `INSERT INTO accounts (id, name, label, owner_name, kind, source, balance_cents, hidden, created_at)
-       VALUES (?, ?, ?, ?, ?, 'manual', ?, 0, ?)`,
-      accountId,
-      account.name,
-      (account.label || account.name).slice(0, 40),
-      account.owner_name ?? "",
-      account.kind,
-      account.balance_cents,
-      stamp,
-    );
-    await exec(
-      db,
-      `INSERT INTO transactions (id, account_id, posted_on, amount_cents, payee, memo, category_id, status, source, created_at, updated_at)
-       VALUES (?, ?, ?, ?, 'Opening balance', '', NULL, 'posted', 'opening', ?, ?)`,
-      nid(),
-      accountId,
-      input.cutover_on,
-      account.balance_cents,
-      stamp,
-      stamp,
+    statements.push(
+      stmt(
+        db,
+        `INSERT INTO accounts (id, name, label, owner_name, kind, source, balance_cents, hidden, created_at)
+         VALUES (?, ?, ?, ?, ?, 'manual', ?, 0, ?)`,
+        accountId,
+        account.name,
+        (account.label || account.name).slice(0, 40),
+        account.owner_name ?? "",
+        account.kind,
+        account.balance_cents,
+        stamp,
+      ),
+      stmt(
+        db,
+        `INSERT INTO transactions (id, account_id, posted_on, amount_cents, payee, memo, category_id, status, source, created_at, updated_at)
+         VALUES (?, ?, ?, ?, 'Opening balance', '', NULL, 'posted', 'opening', ?, ?)`,
+        nid(),
+        accountId,
+        input.cutover_on,
+        account.balance_cents,
+        stamp,
+        stamp,
+      ),
     );
   }
-  await exec(db, "UPDATE app_meta SET cutover_on = ?, cutover_month = ? WHERE id = 1", input.cutover_on, input.month);
-  await audit(db, actor, "import", "budget", input.month, null, {
-    accounts: input.accounts.length,
-    groups: input.groups.length,
-  });
+  statements.push(
+    stmt(db, "UPDATE app_meta SET cutover_on = ?, cutover_month = ? WHERE id = 1", input.cutover_on, input.month),
+    auditStmt(db, actor, "import", "budget", input.month, null, {
+      accounts: input.accounts.length,
+      groups: input.groups.length,
+    }),
+  );
+  await runBatch(db, statements);
   return { ok: true };
 }
 
@@ -649,13 +687,17 @@ export async function importAssignments(
     db,
     `SELECT c.id, c.name, g.name AS group_name FROM categories c JOIN category_groups g ON g.id = c.group_id`,
   );
+  const statements: D1PreparedStatement[] = [];
   for (const assignment of input.assignments) {
     const match = categories.find((cat) => cat.name === assignment.category_name && cat.group_name === assignment.group_name);
     if (!match) return { ok: false, error: "not_found" };
-    const result = await setAssignment(db, actor, match.id, input.month, assignment.assigned_cents, today);
-    if (!result.ok) return result;
+    statements.push(
+      assignStmt(db, match.id, input.month, assignment.assigned_cents),
+      auditStmt(db, actor, "assign", "category", match.id, null, { month: input.month, assignedCents: assignment.assigned_cents }),
+    );
   }
-  await audit(db, actor, "import_assignments", "budget", input.month, null, { count: input.assignments.length });
+  statements.push(auditStmt(db, actor, "import_assignments", "budget", input.month, null, { count: input.assignments.length }));
+  await runBatch(db, statements);
   return { ok: true };
 }
 

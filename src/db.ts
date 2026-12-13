@@ -17,6 +17,21 @@ export async function exec(db: D1Database, sql: string, ...binds: Bind[]): Promi
   return result.meta.changes ?? 0;
 }
 
+/** A prepared statement for a later batch(). Nothing runs until the batch does. */
+export function stmt(db: D1Database, sql: string, ...binds: Bind[]): D1PreparedStatement {
+  return binds.length === 0 ? db.prepare(sql) : db.prepare(sql).bind(...binds);
+}
+
+/**
+ * Runs every statement in one D1 batch. D1 runs a batch as a single transaction:
+ * if any statement fails, none of them is applied. Returns the changes count of each.
+ */
+export async function runBatch(db: D1Database, statements: D1PreparedStatement[]): Promise<number[]> {
+  if (statements.length === 0) return [];
+  const results = await db.batch(statements);
+  return results.map((result) => result.meta?.changes ?? 0);
+}
+
 export function nid(): string {
   return crypto.randomUUID();
 }
