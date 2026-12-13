@@ -54,7 +54,7 @@ You need a Cloudflare account and a Node 22 machine for the one-time setup. Anot
 
 ```bash
 git clone <this repo>
-cd penny
+cd penny-budget
 npm ci
 npx wrangler login
 npx wrangler d1 create penny
@@ -170,14 +170,14 @@ All routes are under `/api`. Responses are JSON. A `POST`, `PUT` or `PATCH` must
 | POST | `/api/accounts/:id/link` | Move a feed onto another account. |
 | GET | `/api/accounts/:id/transactions` | Recent lines. |
 | POST | `/api/transactions` | Add a manual line. |
-| POST | `/api/transactions/:id/category` | `{ category_id }` |
+| POST | `/api/transactions/:id` | Set a line's category: `{ category_id }`, or `null` for Ready to Assign. |
 | PATCH | `/api/transactions/:id` | Correct a line you typed into a manual account: any of `{ date, amount_cents, payee, memo, category_id }`. Bank lines, opening balances and lines in feed accounts return 404. One side of a transfer cannot change its date or amount (400 `in_transfer`). Recorded in the audit log. |
 | DELETE | `/api/transactions/:id` | Delete a line you typed: a pending one in any account, or any one in a manual account. If it is one side of a transfer you typed, both sides are deleted. Recorded in the audit log. |
 | POST | `/api/transfers` | Record a transfer with `{ from_account_id, to_account_id, amount_cents, date, payee, category_id }`, or link two existing lines with `{ outflow_id, inflow_id, category_id }`. A link needs a negative outflow, an inflow of the same size in another account, and neither line already linked (400 `bad_pair`, `same_account` or `already_linked`). A link from an on-budget account to a tracking account keeps the outflow's category or takes `category_id`, and returns 400 `needs_category` without one. |
 | GET | `/api/bills` | Bills. |
-| POST | `/api/bills` | Create one. |
-| PATCH | `/api/bills/:id` | Update one. |
-| GET | `/api/forecast?days=14` | Per-account projection. |
+| POST | `/api/bills` | Create one: `{ name, amount_cents, scheduleKind, scheduleDay, scheduleMonth, scheduleDate, direction, accountId, categoryId, payeePattern, amountRule, dateCertainty, flexDays, autopay, active }`. `scheduleKind` is `monthly`, `weekly`, `yearly` or `once`. A weekly day is 0 (Sunday) to 6, a monthly or yearly day 1 to 31, a month 1 to 12, and a one-off bill needs `scheduleDate`. A bad value returns 400 `bad_bill`, `bad_name` or `bad_amount`; an unknown account or category returns 400 `not_found`. |
+| PATCH | `/api/bills/:id` | Update one. Send only the fields to change, with the same names and checks as `POST`. Open occurrences are planned again from the new schedule; paid and skipped ones stay. 404 if the bill is not there. |
+| GET | `/api/forecast?days=14` | Per-account projection. `days` is a whole number from 1 to the `forecast_days` setting (default 45), which is also what you get without it. Anything else returns 400 `bad_days` with `max`. |
 | GET | `/api/review` | Items waiting on you. |
 | POST | `/api/review/match` | `{ manual_id, simplefin_id }` |
 | POST | `/api/review/keep-both` | Same body. Remembered so it will not auto-match. |
@@ -207,15 +207,15 @@ All routes are under `/api`. Responses are JSON. A `POST`, `PUT` or `PATCH` must
 
 The script reads a YNAB personal access token from the environment at runtime. It is never printed. It imports open accounts, current categories, current available balances, and this month's assignments. It does not import history.
 
-Create a write token in Penny first. Access must allow the machine that runs the script (a service token, as above).
+Create a write token in Penny first. Behind Cloudflare Access the script also needs an Access service token (see An assistant, above). Give it in `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET`, and the script sends them as `CF-Access-Client-Id` and `CF-Access-Client-Secret` on every request to Penny, never to YNAB. Without them Access answers 401.
 
 ```bash
-YNAB_TOKEN='...' npm run import:ynab -- \
+YNAB_TOKEN='...' CF_ACCESS_CLIENT_ID='...' CF_ACCESS_CLIENT_SECRET='...' npm run import:ynab -- \
   --api https://penny.example \
   --penny-token 'penny_...'
 ```
 
-Optional flags: `--budget-id`, `--month YYYY-MM`, `--assignments-only`.
+Optional flags: `--budget-id`, `--month YYYY-MM`, `--assignments-only`, and `--access-client-id` / `--access-client-secret` in place of the environment variables. Environment variables keep the secret out of your shell history and the process list. The script never prints a token. Do not commit any of these values.
 
 The script then GETs `/api/parity` and exits 1 if Ready to Assign, account balances, or category available and assigned amounts differ. YNAB stores milliunits. Penny converts them to cents, half away from zero.
 

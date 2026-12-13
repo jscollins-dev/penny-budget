@@ -32,6 +32,7 @@ import {
   setAssignment,
   skipOccurrence,
   updateAccount,
+  updateBill,
   updateManual,
   type BillInput,
   type ManualEdit,
@@ -638,31 +639,29 @@ async function api(request: Request, env: AppEnv, actor: Actor, url: URL): Promi
   if (request.method === "POST" && path === "/api/bills") {
     const denied = mustWrite(actor);
     if (denied) return denied;
-    const body = await readJson<Partial<BillInput> & { amount_cents?: unknown }>(request);
-    const billAmount = body.amount_cents ?? 0;
-    if (!requireCents(billAmount)) return json({ error: "bad_amount" }, 400);
-    const result = await createBill(env.DB, actor.id, {
-      name: body.name ?? "",
-      amountCents: billAmount,
-      amountRule: body.amountRule === "highest_of_last_3" ? "highest_of_last_3" : "fixed",
-      scheduleKind: body.scheduleKind ?? "monthly",
-      scheduleDay: body.scheduleDay ?? null,
-      scheduleMonth: body.scheduleMonth ?? null,
-      scheduleDate: body.scheduleDate ?? null,
-      direction: body.direction === "income" ? "income" : "outflow",
-      accountId: body.accountId ?? null,
-      autopay: body.autopay !== false,
-      payeePattern: body.payeePattern ?? "",
-      categoryId: body.categoryId ?? null,
-      dateCertainty: body.dateCertainty === "about" ? "about" : "confirmed",
-      flexDays: body.flexDays ?? settings.flexDays,
-      active: body.active !== false,
-    });
+    const body = await readJson<Record<string, unknown>>(request);
+    if (body.amount_cents !== undefined && !requireCents(body.amount_cents)) return json({ error: "bad_amount" }, 400);
+    const result = await createBill(env.DB, actor.id, billFromJson(body, { ...NEW_BILL, flexDays: settings.flexDays }));
     if (result.ok) await rebuildForecast(env.DB);
     return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
   }
+  const billPatch = path.match(/^\/api\/bills\/([^/]+)$/);
+  if (request.method === "PATCH" && billPatch) {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const current = await first<BillRow>(env.DB, "SELECT * FROM bills WHERE id = ?", decodeURIComponent(billPatch[1]));
+    if (!current) return json({ error: "not_found" }, 404);
+    const body = await readJson<Record<string, unknown>>(request);
+    if (body.amount_cents !== undefined && !requireCents(body.amount_cents)) return json({ error: "bad_amount" }, 400);
+    const result = await updateBill(env.DB, actor.id, current.id, billFromJson(body, billFromRow(current)));
+    if (result.ok) await rebuildForecast(env.DB);
+    return result.ok ? json({ ok: true }) : json({ error: result.error }, result.error === "not_found" ? 404 : 400);
+  }
   if (request.method === "GET" && path === "/api/forecast") {
-    return json(await projections(env.DB, today, settings.forecastDays));
+    const raw = url.searchParams.get("days");
+    const days = raw === null || raw === "" ? settings.forecastDays : Number(raw);
+    if (!Number.isInteger(days) || days < 1 || days > settings.forecastDays) return json({ error: "bad_days", max: settings.forecastDays }, 400);
+    return json(await projections(env.DB, today, days));
   }
   if (request.method === "GET" && path === "/api/review") return json(await reviewItems(env.DB, today));
   if (request.method === "POST" && path === "/api/review/match") {
@@ -920,6 +919,88 @@ async function billRows(db: D1Database): Promise<{ id: string; name: string; amo
     pattern: row.payee_pattern,
     active: row.active === 1,
   }));
+}
+
+interface BillRow {
+  id: string;
+  name: string;
+  amount_cents: number;
+  amount_rule: BillInput["amountRule"];
+  schedule_kind: BillInput["scheduleKind"];
+  schedule_day: number | null;
+  schedule_month: number | null;
+  schedule_date: string | null;
+  direction: BillInput["direction"];
+  account_id: string | null;
+  autopay: number;
+  payee_pattern: string;
+  category_id: string | null;
+  date_certainty: BillInput["dateCertainty"];
+  flex_days: number;
+  active: number;
+}
+
+const NEW_BILL: BillInput = {
+  name: "",
+  amountCents: 0,
+  amountRule: "fixed",
+  scheduleKind: "monthly",
+  scheduleDay: null,
+  scheduleMonth: null,
+  scheduleDate: null,
+  direction: "outflow",
+  accountId: null,
+  autopay: true,
+  payeePattern: "",
+  categoryId: null,
+  dateCertainty: "confirmed",
+  flexDays: 2,
+  active: true,
+};
+
+function billFromRow(row: BillRow): BillInput {
+  return {
+    name: row.name,
+    amountCents: row.amount_cents,
+    amountRule: row.amount_rule,
+    scheduleKind: row.schedule_kind,
+    scheduleDay: row.schedule_day,
+    scheduleMonth: row.schedule_month,
+    scheduleDate: row.schedule_date,
+    direction: row.direction,
+    accountId: row.account_id,
+    autopay: row.autopay === 1,
+    payeePattern: row.payee_pattern,
+    categoryId: row.category_id,
+    dateCertainty: row.date_certainty,
+    flexDays: row.flex_days,
+    active: row.active === 1,
+  };
+}
+
+/**
+ * A JSON bill body over a base (a new bill's defaults, or the stored bill for PATCH). Fields left
+ * out keep the base value. Values are passed through as sent; validateBill checks their types.
+ */
+function billFromJson(body: Record<string, unknown>, base: BillInput): BillInput {
+  const pick = <K extends keyof BillInput>(key: K, sent: unknown): BillInput[K] => (sent === undefined ? base[key] : (sent as BillInput[K]));
+  return {
+    name: pick("name", body.name),
+    amountCents: pick("amountCents", body.amount_cents),
+    amountRule: pick("amountRule", body.amountRule),
+    scheduleKind: pick("scheduleKind", body.scheduleKind),
+    scheduleDay: pick("scheduleDay", body.scheduleDay),
+    scheduleMonth: pick("scheduleMonth", body.scheduleMonth),
+    scheduleDate: pick("scheduleDate", body.scheduleDate),
+    direction: pick("direction", body.direction),
+    accountId: pick("accountId", body.accountId),
+    autopay: pick("autopay", body.autopay),
+    payeePattern: pick("payeePattern", body.payeePattern),
+    categoryId: pick("categoryId", body.categoryId),
+    dateCertainty: pick("dateCertainty", body.dateCertainty),
+    flexDays: pick("flexDays", body.flexDays),
+    active: pick("active", body.active),
+  };
 }
 
 function billFromForm(form: URLSearchParams, amountCents: number): BillInput {

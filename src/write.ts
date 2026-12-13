@@ -550,18 +550,66 @@ export interface BillInput {
   active: boolean;
 }
 
+function intIn(value: unknown, min: number, max: number): boolean {
+  return typeof value === "number" && Number.isInteger(value) && value >= min && value <= max;
+}
+
+/**
+ * Checks a bill before it is stored. Returns an error code, or null when it is valid.
+ * A weekly bill's day is 0 (Sunday) to 6; a monthly or yearly bill's day is 1 to 31 (a short
+ * month uses its last day); a month is 1 to 12. A missing day or month means the first (Sunday for
+ * weekly), as before. A one-off bill needs a date.
+ */
+export async function validateBill(db: D1Database, input: BillInput): Promise<string | null> {
+  if (typeof input.name !== "string" || !input.name.trim() || input.name.length > 200) return "bad_name";
+  if (!requireCents(input.amountCents) || input.amountCents < 0) return "bad_amount";
+  if (!["fixed", "highest_of_last_3"].includes(input.amountRule)) return "bad_bill";
+  if (!["outflow", "income"].includes(input.direction)) return "bad_bill";
+  if (!["confirmed", "about"].includes(input.dateCertainty)) return "bad_bill";
+  if (typeof input.payeePattern !== "string" || input.payeePattern.length > 200) return "bad_bill";
+  if (typeof input.autopay !== "boolean" || typeof input.active !== "boolean") return "bad_bill";
+  if (!intIn(input.flexDays, 0, 10)) return "bad_bill";
+  const day = input.scheduleDay;
+  const month = input.scheduleMonth;
+  const date = input.scheduleDate;
+  if (month !== null && !intIn(month, 1, 12)) return "bad_bill";
+  if (date !== null && (typeof date !== "string" || !dateOk(date))) return "bad_bill";
+  if (input.scheduleKind === "weekly") {
+    if (day !== null && !intIn(day, 0, 6)) return "bad_bill";
+  } else if (input.scheduleKind === "monthly" || input.scheduleKind === "yearly") {
+    if (day !== null && !intIn(day, 1, 31)) return "bad_bill";
+  } else if (input.scheduleKind === "once") {
+    if (date === null) return "bad_bill";
+  } else {
+    return "bad_bill";
+  }
+  for (const [table, id] of [["accounts", input.accountId], ["categories", input.categoryId]] as const) {
+    if (id === null) continue;
+    if (typeof id !== "string") return "bad_bill";
+    if (!(await first(db, `SELECT id FROM ${table} WHERE id = ?`, id))) return "not_found";
+  }
+  return null;
+}
+
 export async function createBill(db: D1Database, actor: string, input: BillInput): Promise<Op> {
-  if (!input.name.trim() || !requireCents(input.amountCents) || input.amountCents < 0) return { ok: false, error: "bad_amount" };
+  const invalid = await validateBill(db, input);
+  if (invalid) return { ok: false, error: invalid };
   const id = nid();
   await runBatch(db, [billStmt(db, id, input, true), auditStmt(db, actor, "create", "bill", id, null, { name: input.name.trim() })]);
   return { ok: true };
 }
 
 export async function updateBill(db: D1Database, actor: string, id: string, input: BillInput): Promise<Op> {
-  if (!input.name.trim() || !requireCents(input.amountCents) || input.amountCents < 0) return { ok: false, error: "bad_amount" };
-  const current = await first(db, "SELECT id FROM bills WHERE id = ?", id);
+  const current = await first<Record<string, unknown>>(db, "SELECT * FROM bills WHERE id = ?", id);
   if (!current) return { ok: false, error: "not_found" };
-  await runBatch(db, [billStmt(db, id, input, false), auditStmt(db, actor, "update", "bill", id, null, { name: input.name.trim() })]);
+  const invalid = await validateBill(db, input);
+  if (invalid) return { ok: false, error: invalid };
+  // Occurrences still open are planned again from the new schedule by the next rebuild; paid and skipped ones stay.
+  await runBatch(db, [
+    billStmt(db, id, input, false),
+    stmt(db, "DELETE FROM bill_occurrences WHERE bill_id = ? AND status = 'expected'", id),
+    auditStmt(db, actor, "update", "bill", id, current, { ...input, name: input.name.trim() }),
+  ]);
   return { ok: true };
 }
 

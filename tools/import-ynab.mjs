@@ -4,7 +4,12 @@
 //   YNAB_TOKEN=... node tools/import-ynab.mjs --api https://penny.example --penny-token penny_...
 //   YNAB_TOKEN=... node tools/import-ynab.mjs --assignments-only --api https://penny.example --penny-token penny_...
 //
-// The token is read from the environment and never printed.
+// Behind Cloudflare Access, also give an Access service token. Prefer the environment, so the
+// secret stays out of shell history and the process list:
+//
+//   CF_ACCESS_CLIENT_ID=... CF_ACCESS_CLIENT_SECRET=... YNAB_TOKEN=... node tools/import-ynab.mjs --api ... --penny-token ...
+//
+// --access-client-id and --access-client-secret work too. Tokens are never printed.
 
 const args = process.argv.slice(2);
 function flag(name) {
@@ -17,12 +22,22 @@ const api = flag("--api");
 const pennyToken = flag("--penny-token");
 const budgetId = flag("--budget-id") || process.env.YNAB_BUDGET_ID || "";
 const monthFlag = flag("--month");
+const accessClientId = flag("--access-client-id") || process.env.CF_ACCESS_CLIENT_ID || "";
+const accessClientSecret = flag("--access-client-secret") || process.env.CF_ACCESS_CLIENT_SECRET || "";
 
 if (!process.env.YNAB_TOKEN || !api || !pennyToken) {
   console.error("Usage: YNAB_TOKEN=... node tools/import-ynab.mjs --api https://your-penny --penny-token penny_...");
   console.error("Optional: --budget-id, --month YYYY-MM, --assignments-only");
+  console.error("Behind Cloudflare Access: CF_ACCESS_CLIENT_ID and CF_ACCESS_CLIENT_SECRET (or --access-client-id, --access-client-secret)");
   process.exit(1);
 }
+if (Boolean(accessClientId) !== Boolean(accessClientSecret)) {
+  console.error("Give both the Access client id and the Access client secret, or neither.");
+  process.exit(1);
+}
+
+/** Cloudflare Access service-token headers, when they were given. */
+const accessHeaders = accessClientId ? { "CF-Access-Client-Id": accessClientId, "CF-Access-Client-Secret": accessClientSecret } : {};
 
 const ynabToken = process.env.YNAB_TOKEN;
 
@@ -52,6 +67,7 @@ async function penny(path, options = {}) {
   const response = await fetch(`${api.replace(/\/$/, "")}${path}`, {
     ...options,
     headers: {
+      ...accessHeaders,
       Authorization: `Bearer ${pennyToken}`,
       Accept: "application/json",
       ...(options.body ? { "content-type": "application/json" } : {}),
@@ -66,7 +82,8 @@ async function penny(path, options = {}) {
     body = text.slice(0, 180);
   }
   if (!response.ok) {
-    throw new Error(`Penny ${path} failed with status ${response.status}`);
+    const hint = response.status === 401 || response.status === 403 ? " (check the Penny token and, behind Access, the Access service token)" : "";
+    throw new Error(`Penny ${path} failed with status ${response.status}${hint}`);
   }
   return body;
 }

@@ -438,6 +438,7 @@ export const ERROR_TEXT: Record<string, string> = {
   bad_pair: "Those two lines are not one outflow and its matching inflow.",
   same_account: "Choose two different accounts.",
   already_linked: "One of those lines is already part of a transfer.",
+  bad_bill: "Check the bill: a weekly day is 0-6 (Sunday is 0), a monthly day is 1-31, a month is 1-12, a one-off bill needs a date, and flex days are 0-10.",
   in_transfer: "This line is one side of a transfer. Delete the transfer and enter it again to change its date or amount.",
   already_imported: "Categories already exist. The YNAB import runs once.",
   cap: "The SimpleFIN daily request cap is reached.",
