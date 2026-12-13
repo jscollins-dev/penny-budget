@@ -1,4 +1,5 @@
 import { all, first, nid, nowIso, runBatch, stmt } from "./db";
+import { requireCents } from "./domain/cents";
 import { isEditableMonth } from "./domain/money";
 import { computeBudget } from "./read";
 import { loadSettings } from "./settings";
@@ -60,6 +61,7 @@ export async function setAssignment(
   assignedCents: number,
   today: string,
 ): Promise<Op> {
+  if (!requireCents(assignedCents)) return { ok: false, error: "bad_amount" };
   if (!monthOk(month) || !isEditableMonth(month, today.slice(0, 7))) return { ok: false, error: "month_locked" };
   const category = await first<{ id: string }>(db, "SELECT id FROM categories WHERE id = ?", categoryId);
   if (!category) return { ok: false, error: "not_found" };
@@ -85,7 +87,7 @@ export async function moveMoney(
   amountCents: number,
   today: string,
 ): Promise<Op> {
-  if (amountCents <= 0) return { ok: false, error: "bad_amount" };
+  if (!requireCents(amountCents) || amountCents <= 0) return { ok: false, error: "bad_amount" };
   if (fromId === toId) return { ok: false, error: "same_category" };
   if (!monthOk(month) || !isEditableMonth(month, today.slice(0, 7))) return { ok: false, error: "month_locked" };
   const budget = await computeBudget(db, month, today);
@@ -193,6 +195,7 @@ export async function updateAccount(
 }
 
 export async function adjustBalance(db: D1Database, actor: string, accountId: string, nextCents: number, today: string): Promise<Op> {
+  if (!requireCents(nextCents)) return { ok: false, error: "bad_amount" };
   const account = await first<{ id: string; source: string }>(db, "SELECT id, source FROM accounts WHERE id = ?", accountId);
   if (!account) return { ok: false, error: "not_found" };
   if (account.source !== "manual") return { ok: false, error: "feed_account" };
@@ -203,6 +206,7 @@ export async function adjustBalance(db: D1Database, actor: string, accountId: st
   );
   const delta = nextCents - (row?.cents ?? 0);
   if (delta === 0) return { ok: true };
+  if (!Number.isSafeInteger(delta)) return { ok: false, error: "bad_amount" };
   const id = nid();
   const stamp = nowIso();
   await runBatch(db, [
@@ -262,7 +266,7 @@ export async function createTransaction(
   actor: string,
   input: { accountId: string; date: string; amountCents: number; payee: string; memo: string; categoryId: string | null },
 ): Promise<Op> {
-  if (!dateOk(input.date) || input.amountCents === 0) return { ok: false, error: "bad_amount" };
+  if (!dateOk(input.date) || !requireCents(input.amountCents) || input.amountCents === 0) return { ok: false, error: "bad_amount" };
   const account = await first<{ source: string }>(db, "SELECT source FROM accounts WHERE id = ?", input.accountId);
   if (!account) return { ok: false, error: "not_found" };
   if (input.categoryId) {
@@ -323,7 +327,9 @@ export async function createTransfer(
   actor: string,
   input: { fromId: string; toId: string; amountCents: number; date: string; payee: string; categoryId: string | null },
 ): Promise<Op> {
-  if (input.fromId === input.toId || input.amountCents <= 0 || !dateOk(input.date)) return { ok: false, error: "bad_amount" };
+  if (input.fromId === input.toId || !requireCents(input.amountCents) || input.amountCents <= 0 || !dateOk(input.date)) {
+    return { ok: false, error: "bad_amount" };
+  }
   const from = await first<{ kind: string; source: string }>(db, "SELECT kind, source FROM accounts WHERE id = ?", input.fromId);
   const to = await first<{ kind: string; source: string }>(db, "SELECT kind, source FROM accounts WHERE id = ?", input.toId);
   if (!from || !to) return { ok: false, error: "not_found" };
@@ -379,13 +385,14 @@ export interface BillInput {
 }
 
 export async function createBill(db: D1Database, actor: string, input: BillInput): Promise<Op> {
-  if (!input.name.trim() || input.amountCents < 0) return { ok: false, error: "bad_amount" };
+  if (!input.name.trim() || !requireCents(input.amountCents) || input.amountCents < 0) return { ok: false, error: "bad_amount" };
   const id = nid();
   await runBatch(db, [billStmt(db, id, input, true), auditStmt(db, actor, "create", "bill", id, null, { name: input.name.trim() })]);
   return { ok: true };
 }
 
 export async function updateBill(db: D1Database, actor: string, id: string, input: BillInput): Promise<Op> {
+  if (!input.name.trim() || !requireCents(input.amountCents) || input.amountCents < 0) return { ok: false, error: "bad_amount" };
   const current = await first(db, "SELECT id FROM bills WHERE id = ?", id);
   if (!current) return { ok: false, error: "not_found" };
   await runBatch(db, [billStmt(db, id, input, false), auditStmt(db, actor, "update", "bill", id, null, { name: input.name.trim() })]);
@@ -571,24 +578,84 @@ export interface ImportAccount {
 }
 export interface ImportGroup {
   name: string;
-  sort_order: number;
-  hidden: boolean;
+  sort_order?: number;
+  hidden?: boolean;
   categories: {
     name: string;
-    sort_order: number;
-    hidden: boolean;
+    sort_order?: number;
+    hidden?: boolean;
     target_note?: string;
     available_cents: number;
     assigned_cents: number;
   }[];
 }
 
-export async function importYnab(
-  db: D1Database,
-  actor: string,
-  input: { cutover_on: string; month: string; accounts: ImportAccount[]; groups: ImportGroup[] },
-): Promise<Op> {
-  if (!dateOk(input.cutover_on) || !monthOk(input.month)) return { ok: false, error: "bad_date" };
+export interface ImportPayload {
+  cutover_on: string;
+  month: string;
+  accounts: ImportAccount[];
+  groups: ImportGroup[];
+}
+
+const IMPORT_NAME_MAX = 200;
+const IMPORT_NOTE_MAX = 2_000;
+const IMPORT_MAX_ACCOUNTS = 500;
+const IMPORT_MAX_GROUPS = 500;
+const IMPORT_MAX_CATEGORIES = 2_000;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null && !Array.isArray(value);
+}
+
+function nameOk(value: unknown): value is string {
+  return typeof value === "string" && value.trim().length > 0 && value.length <= IMPORT_NAME_MAX;
+}
+
+function optionalText(value: unknown, max: number): boolean {
+  return value === undefined || value === null || (typeof value === "string" && value.length <= max);
+}
+
+function optionalBool(value: unknown): boolean {
+  return value === undefined || typeof value === "boolean";
+}
+
+function optionalOrder(value: unknown): boolean {
+  return value === undefined || (typeof value === "number" && Number.isSafeInteger(value) && value >= 0);
+}
+
+/** Checks the whole YNAB import before anything is written. Returns an error code, or null when it is valid. */
+export function validateImport(input: unknown): string | null {
+  if (!isRecord(input)) return "bad_import";
+  if (typeof input.cutover_on !== "string" || !dateOk(input.cutover_on)) return "bad_date";
+  if (typeof input.month !== "string" || !monthOk(input.month)) return "bad_date";
+  if (!Array.isArray(input.accounts) || !Array.isArray(input.groups)) return "bad_import";
+  if (input.accounts.length > IMPORT_MAX_ACCOUNTS || input.groups.length > IMPORT_MAX_GROUPS) return "bad_import";
+  for (const account of input.accounts) {
+    if (!isRecord(account) || !nameOk(account.name)) return "bad_import";
+    if (!optionalText(account.label, IMPORT_NAME_MAX) || !optionalText(account.owner_name, IMPORT_NAME_MAX)) return "bad_import";
+    if (account.kind !== "on_budget" && account.kind !== "tracking") return "bad_import";
+    if (!requireCents(account.balance_cents)) return "bad_amount";
+  }
+  let categoryCount = 0;
+  for (const group of input.groups) {
+    if (!isRecord(group) || !nameOk(group.name) || !optionalOrder(group.sort_order) || !optionalBool(group.hidden)) return "bad_import";
+    if (!Array.isArray(group.categories)) return "bad_import";
+    categoryCount += group.categories.length;
+    if (categoryCount > IMPORT_MAX_CATEGORIES) return "bad_import";
+    for (const category of group.categories) {
+      if (!isRecord(category) || !nameOk(category.name) || !optionalOrder(category.sort_order) || !optionalBool(category.hidden)) {
+        return "bad_import";
+      }
+      if (!optionalText(category.target_note, IMPORT_NOTE_MAX)) return "bad_import";
+      if (!requireCents(category.available_cents) || !requireCents(category.assigned_cents)) return "bad_amount";
+    }
+  }
+  return null;
+}
+
+export async function importYnab(db: D1Database, actor: string, input: ImportPayload): Promise<Op> {
+  const invalid = validateImport(input);
+  if (invalid) return { ok: false, error: invalid };
   const existing = await first<{ n: number }>(db, "SELECT COUNT(*) AS n FROM categories");
   if ((existing?.n ?? 0) > 0) return { ok: false, error: "already_imported" };
   const stamp = nowIso();
@@ -601,7 +668,7 @@ export async function importYnab(
         db,
         "INSERT INTO category_groups (id, name, sort_order, hidden) VALUES (?, ?, ?, ?)",
         groupId,
-        group.name,
+        group.name.trim(),
         group.sort_order || ++groupOrder,
         group.hidden ? 1 : 0,
       ),
@@ -614,8 +681,8 @@ export async function importYnab(
           "INSERT INTO categories (id, group_id, name, sort_order, hidden, target_note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
           categoryId,
           groupId,
-          category.name,
-          category.sort_order,
+          category.name.trim(),
+          category.sort_order ?? 0,
           category.hidden ? 1 : 0,
           category.target_note ?? "",
           stamp,
@@ -645,8 +712,8 @@ export async function importYnab(
         `INSERT INTO accounts (id, name, label, owner_name, kind, source, balance_cents, hidden, created_at)
          VALUES (?, ?, ?, ?, ?, 'manual', ?, 0, ?)`,
         accountId,
-        account.name,
-        (account.label || account.name).slice(0, 40),
+        account.name.trim(),
+        (account.label || account.name).trim().slice(0, 40),
         account.owner_name ?? "",
         account.kind,
         account.balance_cents,
@@ -682,7 +749,14 @@ export async function importAssignments(
   input: { month: string; assignments: { group_name: string; category_name: string; assigned_cents: number }[] },
   today: string,
 ): Promise<Op> {
-  if (!monthOk(input.month) || !isEditableMonth(input.month, today.slice(0, 7))) return { ok: false, error: "month_locked" };
+  if (!isRecord(input) || !Array.isArray(input.assignments)) return { ok: false, error: "bad_import" };
+  if (typeof input.month !== "string" || !monthOk(input.month) || !isEditableMonth(input.month, today.slice(0, 7))) {
+    return { ok: false, error: "month_locked" };
+  }
+  for (const assignment of input.assignments) {
+    if (!isRecord(assignment)) return { ok: false, error: "bad_import" };
+    if (!requireCents(assignment.assigned_cents)) return { ok: false, error: "bad_amount" };
+  }
   const categories = await all<{ id: string; name: string; group_name: string }>(
     db,
     `SELECT c.id, c.name, g.name AS group_name FROM categories c JOIN category_groups g ON g.id = c.group_id`,

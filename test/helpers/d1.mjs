@@ -56,13 +56,19 @@ class Statement {
 }
 
 export class TestD1 {
-  constructor() {
+  /** Applies every migration in order, or only those up to and including `through`. */
+  constructor(through = null) {
     this.sqlite = new DatabaseSync(":memory:");
     this.statements = [];
     this.batches = 0;
-    for (const file of readdirSync(migrationsDir).filter((name) => name.endsWith(".sql")).sort()) {
-      this.sqlite.exec(readFileSync(join(migrationsDir, file), "utf8"));
+    for (const file of migrationFiles()) {
+      if (through && file > through) break;
+      this.applyMigration(file);
     }
+  }
+
+  applyMigration(file) {
+    this.sqlite.exec(readFileSync(join(migrationsDir, file), "utf8"));
   }
 
   prepare(sql) {
@@ -106,6 +112,10 @@ export class TestD1 {
   }
 }
 
-export function createTestDb() {
-  return new TestD1();
+export function migrationFiles() {
+  return readdirSync(migrationsDir).filter((name) => name.endsWith(".sql")).sort();
+}
+
+export function createTestDb(through = null) {
+  return new TestD1(through);
 }

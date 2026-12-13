@@ -142,7 +142,7 @@ There is no AI in the app. The API is there so a tool you run can read and write
 
 ## API
 
-All routes are under `/api`. Responses are JSON. Writes expect `application/json`.
+All routes are under `/api`. Responses are JSON. Writes expect `application/json`. Every `*_cents` field must be a JSON integer within ±100,000,000,000. A fraction, a string or a missing amount returns 400 `bad_amount`. The database also refuses non-integer amounts.
 
 | Method | Path | |
 | --- | --- | --- |

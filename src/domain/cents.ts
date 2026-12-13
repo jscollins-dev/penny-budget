@@ -43,3 +43,11 @@ export function milliunitsToCents(milliunits: number): number {
   const abs = Math.abs(milliunits);
   return sign * Math.floor((abs + 5) / 10);
 }
+
+/** Largest amount Penny accepts anywhere: $1,000,000,000.00. */
+export const MAX_ABS_CENTS = 100_000_000_000;
+
+/** True only for a whole number of cents, as a JSON number, within ±MAX_ABS_CENTS. Rejects 12.5, "1e3", NaN and strings. */
+export function requireCents(value: unknown): value is number {
+  return typeof value === "number" && Number.isSafeInteger(value) && Math.abs(value) <= MAX_ABS_CENTS;
+}

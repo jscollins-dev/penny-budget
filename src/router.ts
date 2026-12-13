@@ -1,5 +1,5 @@
 import { authenticate, issueToken, type Actor } from "./auth";
-import { parseMoney } from "./domain/cents";
+import { parseMoney, requireCents } from "./domain/cents";
 import { all, exec, first } from "./db";
 import type { AppEnv } from "./env";
 import { ERROR_TEXT, accountPage, accountsPage, billsPage, budgetPage, reviewPage, settingsPage, moneyInputValue } from "./html";
@@ -423,15 +423,17 @@ async function api(request: Request, env: AppEnv, actor: Actor, url: URL): Promi
   if (request.method === "POST" && path === "/api/budget/assign") {
     const denied = mustWrite(actor);
     if (denied) return denied;
-    const body = await readJson<{ category_id?: string; month?: string; assigned_cents?: number }>(request);
-    const result = await setAssignment(env.DB, actor.id, body.category_id ?? "", body.month ?? "", Number(body.assigned_cents), today);
+    const body = await readJson<{ category_id?: string; month?: string; assigned_cents?: unknown }>(request);
+    if (!requireCents(body.assigned_cents)) return json({ error: "bad_amount" }, 400);
+    const result = await setAssignment(env.DB, actor.id, body.category_id ?? "", body.month ?? "", body.assigned_cents, today);
     return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
   }
   if (request.method === "POST" && path === "/api/budget/move") {
     const denied = mustWrite(actor);
     if (denied) return denied;
-    const body = await readJson<{ from_category_id?: string; to_category_id?: string; month?: string; amount_cents?: number }>(request);
-    const result = await moveMoney(env.DB, actor.id, body.from_category_id ?? "", body.to_category_id ?? "", body.month ?? "", Number(body.amount_cents), today);
+    const body = await readJson<{ from_category_id?: string; to_category_id?: string; month?: string; amount_cents?: unknown }>(request);
+    if (!requireCents(body.amount_cents)) return json({ error: "bad_amount" }, 400);
+    const result = await moveMoney(env.DB, actor.id, body.from_category_id ?? "", body.to_category_id ?? "", body.month ?? "", body.amount_cents, today);
     return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
   }
   if (request.method === "GET" && path === "/api/accounts") {
@@ -459,8 +461,9 @@ async function api(request: Request, env: AppEnv, actor: Actor, url: URL): Promi
   if (request.method === "POST" && accountBalance) {
     const denied = mustWrite(actor);
     if (denied) return denied;
-    const body = await readJson<{ balance_cents?: number }>(request);
-    const result = await adjustBalance(env.DB, actor.id, decodeURIComponent(accountBalance[1]), Number(body.balance_cents), today);
+    const body = await readJson<{ balance_cents?: unknown }>(request);
+    if (!requireCents(body.balance_cents)) return json({ error: "bad_amount" }, 400);
+    const result = await adjustBalance(env.DB, actor.id, decodeURIComponent(accountBalance[1]), body.balance_cents, today);
     return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
   }
   const accountLink = path.match(/^\/api\/accounts\/([^/]+)\/link$/);
@@ -491,11 +494,12 @@ async function api(request: Request, env: AppEnv, actor: Actor, url: URL): Promi
   if (request.method === "POST" && path === "/api/transactions") {
     const denied = mustWrite(actor);
     if (denied) return denied;
-    const body = await readJson<{ account_id?: string; date?: string; amount_cents?: number; payee?: string; memo?: string; category_id?: string | null }>(request);
+    const body = await readJson<{ account_id?: string; date?: string; amount_cents?: unknown; payee?: string; memo?: string; category_id?: string | null }>(request);
+    if (!requireCents(body.amount_cents)) return json({ error: "bad_amount" }, 400);
     const result = await createTransaction(env.DB, actor.id, {
       accountId: body.account_id ?? "",
       date: body.date ?? "",
-      amountCents: Number(body.amount_cents),
+      amountCents: body.amount_cents,
       payee: body.payee ?? "",
       memo: body.memo ?? "",
       categoryId: body.category_id ?? null,
@@ -519,13 +523,14 @@ async function api(request: Request, env: AppEnv, actor: Actor, url: URL): Promi
   if (request.method === "POST" && path === "/api/transfers") {
     const denied = mustWrite(actor);
     if (denied) return denied;
-    const body = await readJson<{ from_account_id?: string; to_account_id?: string; amount_cents?: number; date?: string; payee?: string; category_id?: string | null; outflow_id?: string; inflow_id?: string }>(request);
+    const body = await readJson<{ from_account_id?: string; to_account_id?: string; amount_cents?: unknown; date?: string; payee?: string; category_id?: string | null; outflow_id?: string; inflow_id?: string }>(request);
+    if (!body.outflow_id && !requireCents(body.amount_cents)) return json({ error: "bad_amount" }, 400);
     const result = body.outflow_id
       ? await linkTransfer(env.DB, actor.id, body.outflow_id, body.inflow_id ?? "")
       : await createTransfer(env.DB, actor.id, {
           fromId: body.from_account_id ?? "",
           toId: body.to_account_id ?? "",
-          amountCents: Number(body.amount_cents),
+          amountCents: body.amount_cents as number,
           date: body.date ?? today,
           payee: body.payee ?? "Transfer",
           categoryId: body.category_id ?? null,
@@ -536,10 +541,12 @@ async function api(request: Request, env: AppEnv, actor: Actor, url: URL): Promi
   if (request.method === "POST" && path === "/api/bills") {
     const denied = mustWrite(actor);
     if (denied) return denied;
-    const body = await readJson<Partial<BillInput> & { amount_cents?: number }>(request);
+    const body = await readJson<Partial<BillInput> & { amount_cents?: unknown }>(request);
+    const billAmount = body.amount_cents ?? 0;
+    if (!requireCents(billAmount)) return json({ error: "bad_amount" }, 400);
     const result = await createBill(env.DB, actor.id, {
       name: body.name ?? "",
-      amountCents: Number(body.amount_cents ?? 0),
+      amountCents: billAmount,
       amountRule: body.amountRule === "highest_of_last_3" ? "highest_of_last_3" : "fixed",
       scheduleKind: body.scheduleKind ?? "monthly",
       scheduleDay: body.scheduleDay ?? null,
@@ -671,6 +678,7 @@ async function api(request: Request, env: AppEnv, actor: Actor, url: URL): Promi
     const denied = mustWrite(actor);
     if (denied) return denied;
     const body = await readJson<Parameters<typeof importYnab>[2]>(request);
+    if (body === null || typeof body !== "object") return json({ error: "bad_import" }, 400);
     const result = await importYnab(env.DB, actor.id, body);
     return result.ok ? json({ ok: true }) : json({ error: result.error }, result.error === "already_imported" ? 409 : 400);
   }
@@ -678,6 +686,7 @@ async function api(request: Request, env: AppEnv, actor: Actor, url: URL): Promi
     const denied = mustWrite(actor);
     if (denied) return denied;
     const body = await readJson<Parameters<typeof importAssignments>[2]>(request);
+    if (body === null || typeof body !== "object") return json({ error: "bad_import" }, 400);
     const result = await importAssignments(env.DB, actor.id, body, today);
     return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
   }
