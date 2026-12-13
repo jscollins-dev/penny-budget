@@ -108,7 +108,9 @@ export function budgetPage(input: {
   const body = `${notice(input.notice)}
     <section class="banner">
       <p class="eyebrow">Ready to Assign</p>
-      <p class="figure">${esc(formatMoney(input.budget.readyToAssignCents))}</p>
+      ${input.budget.readyToAssignCents === null
+        ? `<p class="note">Shown for this month and next only. It uses today's account balances, so it has no meaning for ${esc(input.budget.month)}. <a href="/">Back to this month</a></p>`
+        : `<p class="figure">${esc(formatMoney(input.budget.readyToAssignCents))}</p>`}
       <p class="asof">Bank data as of ${esc(formatAsOf(input.budget.asOf, input.timeZone))}</p>
       <form method="get" action="/" class="inline">
         <label>Month <input name="month" value="${esc(input.budget.month)}" pattern="\\d{4}-\\d{2}"></label>

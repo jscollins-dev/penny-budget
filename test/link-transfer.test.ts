@@ -72,7 +72,7 @@ describe("linkTransfer keeps a needed category", () => {
     expect(await linkTransfer(db, "t", "pay", "loan-in", "car")).toEqual({ ok: true });
     expect(categories(db)).toMatchObject({ pay: "car", "loan-in": null });
     // The payment draws from the Car envelope instead of shrinking Ready to Assign.
-    expect((await computeBudget(db, MONTH, TODAY)).readyToAssignCents).toBe(before + 10_000);
+    expect((await computeBudget(db, MONTH, TODAY)).readyToAssignCents).toBe(before! + 10_000);
   });
 
   it("keeps a category the outflow already has", async () => {

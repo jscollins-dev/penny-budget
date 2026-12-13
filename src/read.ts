@@ -121,7 +121,11 @@ export interface BudgetModel {
   month: string;
   todayMonth: string;
   editable: boolean;
-  readyToAssignCents: number;
+  /**
+   * On-budget cash today minus every category's available in `month`. It is only meaningful for
+   * this month and next, the months you can still budget, so for any other month it is null.
+   */
+  readyToAssignCents: number | null;
   asOf: string | null;
   groups: {
     id: string;
@@ -216,14 +220,13 @@ export async function computeBudget(db: D1Database, month: string, today: string
       suggestions: coverSuggestions(suggestions, cat.id).map((item) => ({ id: item.id, name: item.name })),
     });
   }
+  const editable = isEditableMonth(month, today.slice(0, 7));
   return {
     month,
     todayMonth: today.slice(0, 7),
-    editable: isEditableMonth(month, today.slice(0, 7)),
-    readyToAssignCents: readyToAssign(
-      onBudget,
-      views.map((cat) => cat.availableCents),
-    ),
+    editable,
+    // Today's balances against another month's categories add up to nothing real.
+    readyToAssignCents: editable ? readyToAssign(onBudget, views.map((cat) => cat.availableCents)) : null,
     asOf: info.asOf,
     groups,
     onBudgetCents: onBudget,

@@ -26,7 +26,7 @@ v1 leaves out splits, reports, reconciliation, goals, multi-budget, and YNAB-sty
 
 ## Money
 
-Amounts are integer cents. Ready to Assign is on-budget cash minus the available amount of every category, including categories that are overspent.
+Amounts are integer cents. Ready to Assign is on-budget cash minus the available amount of every category, including categories that are overspent. It uses today's balances, so Penny shows it only for this month and next. For an earlier or later month the budget page leaves it out, and `/api/budget` and `/api/parity` return `null` for it.
 
 During the month, overspending stays in that category and Ready to Assign does not move. At the next month, a negative available becomes zero, and Ready to Assign drops by that amount. Positive available carries forward.
 
@@ -160,7 +160,7 @@ All routes are under `/api`. Responses are JSON. A `POST`, `PUT` or `PATCH` must
 | Method | Path | |
 | --- | --- | --- |
 | GET | `/api/health` | Liveness. |
-| GET | `/api/budget?month=YYYY-MM` | Ready to Assign, categories, activity, available. |
+| GET | `/api/budget?month=YYYY-MM` | Ready to Assign, categories, activity, available. `readyToAssignCents` is `null` unless the month is this month or next. |
 | POST | `/api/budget/assign` | `{ category_id, month, assigned_cents }` |
 | POST | `/api/budget/move` | `{ from_category_id, to_category_id, month, amount_cents }` |
 | GET | `/api/accounts` | Balances. |
