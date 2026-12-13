@@ -715,7 +715,7 @@ export async function dispatchAlerts(env: AppEnv, reason: "sync" | "afternoon" |
     const move = shortfallCents(window.lowestCents, settings.cushionCents);
     const kind = move > 0 ? shortfallKind(today, window.lowestDate, settings.headsUpDays) : null;
     const day = projection.days.find((item) => item.date === window.lowestDate);
-    const bill = day?.events.filter((event) => event.direction === "outflow" && event.status !== "paid" && event.status !== "skipped").sort((a, b) => b.amountCents - a.amountCents)[0];
+    const bill = day?.events.filter((event) => event.direction === "outflow" && (event.status === "expected" || event.status === "late")).sort((a, b) => b.amountCents - a.amountCents)[0];
     summaries.push({
       id: account.id,
       label: account.label,

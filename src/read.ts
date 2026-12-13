@@ -584,6 +584,8 @@ export const LATE_LOOKBACK_DAYS = 7;
  *   see the payment, and a bill that was paid would be counted twice. Skip the occurrence on Bills
  *   to drop it from the forecast.
  * - Late income is never counted: a paycheck that has not arrived must not hide a shortfall.
+ * - An open outflow whose charge is already pending at the bank is `covered` and does not move the
+ *   balance again (see pendingCovered).
  */
 export async function forecastEvents(
   db: D1Database,
@@ -594,6 +596,8 @@ export async function forecastEvents(
   const settings = loaded ?? (await loadSettings(db));
   const end = addDays(today, dayCount - 1);
   const rows = await all<{
+    id: string;
+    bill_id: string;
     nominal_on: string;
     amount_cents: number;
     status: ForecastEvent["status"];
@@ -603,27 +607,26 @@ export async function forecastEvents(
     date_certainty: Certainty;
     flex_days: number;
     payee_pattern: string;
+    amount_rule: AmountRule;
     active: number;
   }>(
     db,
-    `SELECT o.nominal_on, o.amount_cents, o.status, b.name, b.direction, b.account_id, b.date_certainty, b.flex_days,
-            b.payee_pattern, b.active
+    `SELECT o.id, o.bill_id, o.nominal_on, o.amount_cents, o.status, b.name, b.direction, b.account_id, b.date_certainty,
+            b.flex_days, b.payee_pattern, b.amount_rule, b.active
      FROM bill_occurrences o JOIN bills b ON b.id = o.bill_id
      WHERE o.nominal_on >= ? AND o.nominal_on <= ?
      ORDER BY o.nominal_on`,
     addDays(today, -Math.max(LATE_LOOKBACK_DAYS, MAX_FLEX_DAYS)),
     addDays(end, MAX_FLEX_DAYS),
   );
-  const events: (ForecastEvent & { accountId: string | null })[] = [];
+  const counted: { row: (typeof rows)[number]; date: string; status: ForecastEvent["status"] }[] = [];
   for (const row of rows) {
     const flex = row.flex_days || settings.flexDays;
     const planned = plannedDate(row.nominal_on, row.direction, row.date_certainty, flex, today);
     const onTime = lastDueDate(row.nominal_on, row.direction, row.date_certainty, flex) >= today;
     const open = row.status === "expected" || row.status === "late";
-    let date: string | null = null;
-    let status = row.status;
     if (onTime) {
-      if (planned >= today && planned <= end) date = planned;
+      if (planned >= today && planned <= end) counted.push({ row, date: planned, status: row.status });
     } else if (
       open &&
       row.direction === "outflow" &&
@@ -631,13 +634,71 @@ export async function forecastEvents(
       row.payee_pattern !== "" &&
       row.active === 1
     ) {
-      date = today;
-      status = "late";
+      counted.push({ row, date: today, status: "late" });
     }
-    if (date === null) continue;
-    events.push({ date, name: row.name, amountCents: row.amount_cents, direction: row.direction, status, accountId: row.account_id });
   }
-  return events.sort((a, b) => a.date.localeCompare(b.date));
+  const covered = await pendingCovered(
+    db,
+    today,
+    settings,
+    counted.filter((item) => item.status === "expected" || item.status === "late").map((item) => item.row),
+  );
+  return counted
+    .map(({ row, date, status }) => ({
+      date,
+      name: row.name,
+      amountCents: row.amount_cents,
+      direction: row.direction,
+      status: covered.has(row.id) ? ("covered" as const) : status,
+      accountId: row.account_id,
+    }))
+    .sort((a, b) => a.date.localeCompare(b.date));
+}
+
+/**
+ * Open outflow occurrences whose charge is already pending at the bank. The working balance already
+ * includes a pending charge, so counting the bill as well would take it off twice. A pending bank
+ * line covers an occurrence when it is in the bill's account and matches the payee pattern, the
+ * direction and the amount (amountFits) within the bill's payment window of the due date, by the
+ * same rules as a posted line (matchBillPayments). Nothing is stored: if the pending line
+ * disappears, the occurrence counts again on the next read.
+ */
+async function pendingCovered(
+  db: D1Database,
+  today: string,
+  settings: Settings,
+  open: { id: string; bill_id: string; nominal_on: string; amount_cents: number; direction: "outflow" | "income"; account_id: string | null; payee_pattern: string; amount_rule: AmountRule; date_certainty: Certainty; flex_days: number }[],
+): Promise<Set<string>> {
+  const candidates = open.filter((row) => row.direction === "outflow" && row.account_id !== null && row.payee_pattern !== "");
+  if (candidates.length === 0) return new Set();
+  // Lines the bank shows as pending: its own, and typed entries it has attached a pending id to.
+  const txs = await all<{ id: string; accountId: string; date: string; amountCents: number; payee: string }>(
+    db,
+    `SELECT id, account_id AS accountId, posted_on AS date, amount_cents AS amountCents, payee FROM transactions
+     WHERE status = 'pending' AND (source = 'bank' OR simplefin_id IS NOT NULL) AND amount_cents < 0 AND posted_on >= ?`,
+    addDays(today, -(LATE_LOOKBACK_DAYS + MAX_FLEX_DAYS)),
+  );
+  if (txs.length === 0) return new Set();
+  const bills = new Map(
+    candidates.map((row) => [
+      row.bill_id,
+      {
+        id: row.bill_id,
+        accountId: row.account_id,
+        payeePattern: row.payee_pattern,
+        direction: row.direction,
+        amountRule: row.amount_rule,
+        windowDays: payWindowDays(row.date_certainty, row.flex_days || settings.flexDays),
+      },
+    ]),
+  );
+  const plan = matchBillPayments({
+    txs,
+    bills: [...bills.values()],
+    occurrences: candidates.map((row) => ({ id: row.id, billId: row.bill_id, date: row.nominal_on, amountCents: row.amount_cents })),
+    usedTxIds: new Set(),
+  });
+  return new Set(plan.paid.map((match) => match.occurrenceId));
 }
 
 export function todayIn(timeZone: string, now = new Date()): string {

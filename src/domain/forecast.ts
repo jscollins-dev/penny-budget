@@ -91,7 +91,8 @@ export interface ForecastEvent {
   name: string;
   amountCents: number;
   direction: Direction;
-  status: "expected" | "paid" | "skipped" | "late";
+  /** `covered`: still open, but its charge is pending at the bank, so the balance already has it. */
+  status: "expected" | "paid" | "skipped" | "late" | "covered";
 }
 
 export interface ProjectionDay {

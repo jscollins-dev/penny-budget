@@ -127,7 +127,7 @@ button.ghost, .button.ghost { background: transparent; color: var(--green); bord
 .day.low { outline: 2px solid var(--amber); }
 .day strong { display: block; font-size: 0.95rem; }
 .dot { display: block; font-size: 0.78rem; color: var(--muted); }
-.dot.paid { color: var(--green); }
+.dot.paid, .dot.covered { color: var(--green); }
 .dot.late { color: var(--amber); }
 table { width: 100%; border-collapse: collapse; }
 th, td { text-align: left; padding: 0.55rem 0.3rem; border-bottom: 1px solid var(--line); vertical-align: top; }
