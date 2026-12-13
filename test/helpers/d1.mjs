@@ -37,20 +37,24 @@ class Statement {
   }
 
   async all() {
+    this.owner.queries += 1;
     return this.execute();
   }
 
   async run() {
+    this.owner.queries += 1;
     return this.execute();
   }
 
   async first(column) {
+    this.owner.queries += 1;
     const row = this.execute().results[0] ?? null;
     if (row && column) return row[column] ?? null;
     return row;
   }
 
   async raw() {
+    this.owner.queries += 1;
     return this.execute().results.map((row) => Object.values(row));
   }
 }
@@ -61,6 +65,10 @@ export class TestD1 {
     this.sqlite = new DatabaseSync(":memory:");
     this.statements = [];
     this.batches = 0;
+    // What D1 counts against "queries per Worker invocation": each statement run on its own, and
+    // each batch() as one, however many statements it holds. batchSizes records each batch's size.
+    this.queries = 0;
+    this.batchSizes = [];
     for (const file of migrationFiles()) {
       if (through && file > through) break;
       this.applyMigration(file);
@@ -77,6 +85,9 @@ export class TestD1 {
 
   async batch(statements) {
     this.batches += 1;
+    this.queries += 1;
+    this.batchSizes.push(statements.length);
+    if (this.failBatchAt !== undefined && this.batches === this.failBatchAt) throw new Error("injected batch failure");
     this.sqlite.exec("BEGIN");
     try {
       const results = statements.map((statement) => statement.execute());
@@ -105,6 +116,14 @@ export class TestD1 {
   /** Makes every insert into `table` fail, to prove a multi-step write leaves nothing behind. */
   failInsertsInto(table) {
     this.sqlite.exec(`CREATE TRIGGER fail_${table} BEFORE INSERT ON ${table} BEGIN SELECT RAISE(ABORT, 'injected failure'); END`);
+  }
+
+  /** Resets the query counters, to measure one invocation. */
+  resetCounts() {
+    this.statements = [];
+    this.batches = 0;
+    this.queries = 0;
+    this.batchSizes = [];
   }
 
   clearFailure(table) {

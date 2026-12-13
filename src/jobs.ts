@@ -12,7 +12,7 @@ import {
   type BillSpec,
 } from "./domain/forecast";
 import { SIMPLEFIN_DAILY_CAP, planSync, planTransfers, shouldRunScheduledSync, syncStartUnix, type BankRow, type LedgerTx } from "./domain/sync";
-import { all, exec, first, nid, nowIso, runBatch, runChunked, stmt } from "./db";
+import { BATCH_LIMIT, all, exec, first, nid, nowIso, runBatch, runChunked, stmt } from "./db";
 import type { AppEnv } from "./env";
 import { log } from "./log";
 import { balances, billPaymentPlan, forecastEvents, todayIn, type AccountRow } from "./read";
@@ -38,38 +38,57 @@ interface SfAccount {
 /**
  * One hourly cron (17 * * * *) does everything. The local hour comes from controller.scheduledTime,
  * not from the clock, so a run that starts late still counts for the hour it was scheduled for.
+ * A run loads settings once, rebuilds the forecast at most once, and reads balances and the forecast
+ * for alerts at most once, however many alerts it sends, to keep its D1 queries few (README: plans).
  */
 export async function runScheduled(controller: ScheduledController, env: AppEnv): Promise<void> {
   const settings = await loadSettings(env.DB);
   if (!settings.syncEnabled) {
     // No pulls and no alerts, but the Bills page still rolls forward. Pages never rebuild it themselves.
-    await rebuildForecast(env.DB);
+    await rebuildForecast(env.DB, settings);
     log("schedule_skipped", { reason: "killed" });
     return;
   }
   const scheduled = new Date(controller.scheduledTime);
   const zone = zonedParts(scheduled, settings.timezone);
+  let rebuilt = false;
+  let state: AlertState | null = null;
+  const prepared = async (): Promise<AlertState> => {
+    if (!rebuilt) {
+      await rebuildForecast(env.DB, settings);
+      rebuilt = true;
+    }
+    state ??= await loadAlertState(env.DB, settings);
+    return state;
+  };
   let syncError: unknown = null;
   if (shouldRunScheduledSync(zone.hour, settings.quietHour)) {
     try {
-      await runSimpleFinSync(env, "schedule");
-      await rebuildForecast(env.DB);
-      await dispatchAlerts(env, "sync");
-      await dispatchHealth(env);
+      await runSimpleFinSync(env, "schedule", settings);
+      const ready = await prepared();
+      await dispatchAlerts(env, "sync", ready);
+      await dispatchHealth(env, ready);
     } catch (error) {
       // Timed alerts below still run. The error is rethrown after them.
       syncError = error;
     }
   } else {
-    await rebuildForecast(env.DB);
+    await rebuildForecast(env.DB, settings);
+    rebuilt = true;
     log("schedule_skipped", { reason: "quiet_hour" });
   }
-  await runTimedAlerts(env, settings, zone, scheduled);
+  await runTimedAlerts(env, settings, zone, scheduled, prepared);
   if (syncError) throw syncError;
 }
 
 /** The afternoon and morning alerts, when the scheduled local hour is the configured one. Once per local hour. */
-async function runTimedAlerts(env: AppEnv, settings: Settings, zone: ZonedParts, scheduled: Date): Promise<void> {
+async function runTimedAlerts(
+  env: AppEnv,
+  settings: Settings,
+  zone: ZonedParts,
+  scheduled: Date,
+  prepared: () => Promise<AlertState>,
+): Promise<void> {
   const due: ("afternoon" | "morning")[] = [];
   if (zone.hour === settings.alertHour) due.push("afternoon");
   if (zone.hour === settings.reminderHour) due.push("morning");
@@ -88,9 +107,9 @@ async function runTimedAlerts(env: AppEnv, settings: Settings, zone: ZonedParts,
       continue;
     }
     try {
-      await rebuildForecast(env.DB);
-      await dispatchAlerts(env, reason);
-      if (reason === "afternoon") await dispatchHealth(env);
+      const ready = await prepared();
+      await dispatchAlerts(env, reason, ready);
+      if (reason === "afternoon") await dispatchHealth(env, ready);
     } catch (error) {
       // Release the hour so a retry of this run can send it.
       await exec(env.DB, "DELETE FROM alert_dispatches WHERE slot = ?", slot);
@@ -102,8 +121,12 @@ async function runTimedAlerts(env: AppEnv, settings: Settings, zone: ZonedParts,
 /** How long one pull may hold the sync lease. A pull that dies mid-way frees it after this. */
 const SYNC_LEASE_MS = 5 * 60 * 1000;
 
-export async function runSimpleFinSync(env: AppEnv, source: "schedule" | "manual"): Promise<{ ok: boolean; error: string | null }> {
-  const settings = await loadSettings(env.DB);
+export async function runSimpleFinSync(
+  env: AppEnv,
+  source: "schedule" | "manual",
+  loaded?: Settings,
+): Promise<{ ok: boolean; error: string | null }> {
+  const settings = loaded ?? (await loadSettings(env.DB));
   if (!settings.syncEnabled) return { ok: false, error: "killed" };
   if (!env.SIMPLEFIN_ACCESS_URL) return finish(env, false, "not_configured", 0, 0, 0);
   if (settings.syncBackoffUntil && Date.parse(settings.syncBackoffUntil) > Date.now()) return finish(env, false, "backoff", 0, 0, 0);
@@ -207,9 +230,10 @@ async function leasedSync(env: AppEnv, accessUrl: string, settings: Settings, so
     log("sync_ok", { source, rows_seen: pulled.rowsSeen, rows_new: inserted });
     return { ok: true, error: null };
   } catch (error) {
-    await completeRun(env, runId, false, "network", 0, 0);
-    log("sync_failed", { code: "network", name: error instanceof Error ? error.name : "error", source });
-    return { ok: false, error: "network" };
+    const code = error instanceof FeedWriteError ? "write_failed" : "network";
+    await completeRun(env, runId, false, code, 0, 0);
+    log("sync_failed", { code, name: error instanceof Error ? error.name : "error", source });
+    return { ok: false, error: code };
   }
 }
 
@@ -290,12 +314,29 @@ function accountsFrom(body: unknown): SfAccount[] {
   return Array.isArray(accounts) ? (accounts as SfAccount[]) : [];
 }
 
+/** A failed write part way through a pull. The chunks before it are committed. */
+class FeedWriteError extends Error {
+  constructor(readonly cause: unknown) {
+    super("feed_write_failed");
+  }
+}
+
+/**
+ * Writes one pull. Reads and planning come first, then the writes go to D1 in chunks of at most
+ * BATCH_LIMIT statements, each one batch and so atomic.
+ * - All the writes that depend on each other for one account (its row, the patches to existing
+ *   lines, drops, and its staged rows) are in one chunk, followed by that account's new bank lines.
+ *   Only new bank lines are ever split across chunks. Each is an INSERT OR IGNORE on the unique
+ *   (account_id, simplefin_id) index and stands on its own.
+ * - If a chunk fails, the chunks before it stay, the pull is recorded as failed, and the sync
+ *   window does not move. The next pull asks for the same window: lines already written are known
+ *   and change nothing, and the rest are written then. Auto transfer links and "returned payment"
+ *   alerts still run for the lines that were written before the failure.
+ */
 async function applyFeed(env: AppEnv, accounts: SfAccount[], settings: Settings, cutoverOn: string | null, startUnix: number): Promise<number> {
   const db = env.DB;
   const today = todayIn(settings.timezone);
   const windowStart = unixToZonedDate(startUnix, settings.timezone);
-  // Reads and planning come first. Every write for every account then goes to D1 in one batch,
-  // so a failure part way through a pull leaves the ledger as it was.
   const keepRows = await all<{ manual_id: string; simplefin_id: string }>(
     db,
     "SELECT manual_id, simplefin_id FROM match_decisions",
@@ -303,15 +344,28 @@ async function applyFeed(env: AppEnv, accounts: SfAccount[], settings: Settings,
   const keepBoth = new Set(keepRows.map((row) => `${row.manual_id}|${row.simplefin_id}`));
   const transferRows = await all<{ outflow_id: string; inflow_id: string }>(db, "SELECT outflow_id, inflow_id FROM transfers");
   const linkedIds = new Set(transferRows.flatMap((row) => [row.outflow_id, row.inflow_id]));
-  const statements: D1PreparedStatement[] = [];
-  const inserted: { id: string; index: number; payee: string; status: string }[] = [];
+  const known = await all<KnownAccount>(db, "SELECT id, simplefin_id, name FROM accounts");
+  const chunks: D1PreparedStatement[][] = [];
+  const inserted: { id: string; chunk: number; index: number; payee: string; status: string }[] = [];
   const claimed = new Set<string>();
   const seenFeeds = new Set<string>();
+  /** Adds statements that must commit together, starting a new chunk when they do not fit. */
+  const place = (group: D1PreparedStatement[]): { chunk: number; index: number } => {
+    let last = chunks[chunks.length - 1];
+    if (!last || (last.length > 0 && last.length + group.length > BATCH_LIMIT)) {
+      last = [];
+      chunks.push(last);
+    }
+    const at = { chunk: chunks.length - 1, index: last.length };
+    last.push(...group);
+    return at;
+  };
   for (const account of accounts) {
     if (!account.id || !account.name) continue;
     if (seenFeeds.has(account.id)) continue;
     seenFeeds.add(account.id);
-    const accountId = await planFeedAccount(db, account, claimed, statements);
+    const core: D1PreparedStatement[] = [];
+    const accountId = planFeedAccount(db, account, known, claimed, core);
     const existing = await all<LedgerTx & { memo?: string }>(
       db,
       `SELECT id, account_id AS accountId, posted_on AS date, amount_cents AS amountCents, payee, category_id AS categoryId,
@@ -319,6 +373,7 @@ async function applyFeed(env: AppEnv, accounts: SfAccount[], settings: Settings,
        FROM transactions WHERE account_id = ?`,
       accountId,
     );
+    const byId = new Map(existing.map((row) => [row.id, row]));
     const incoming: BankRow[] = [];
     for (const tx of account.transactions ?? []) {
       if (!tx.id || !tx.amount) continue;
@@ -344,11 +399,48 @@ async function applyFeed(env: AppEnv, accounts: SfAccount[], settings: Settings,
       keepBoth,
       linkedIds,
     });
+    for (const patch of plan.patches) {
+      const current = byId.get(patch.id) as Record<string, unknown> | undefined;
+      const sets: string[] = [];
+      const binds: (string | number | null)[] = [];
+      for (const [key, value] of Object.entries(patch.set)) {
+        const column = PATCH_COLUMNS[key];
+        if (!column) continue;
+        // A known bank line is re-sent on every pull. Skip what would not change anything.
+        if (current && (current[key] ?? null) === (value ?? null)) continue;
+        sets.push(`${column} = ?`);
+        binds.push(value ?? null);
+      }
+      if (sets.length) {
+        sets.push("updated_at = ?");
+        binds.push(nowIso(), patch.id);
+        core.push(stmt(db, `UPDATE transactions SET ${sets.join(", ")} WHERE id = ?`, ...binds));
+      }
+    }
+    for (const id of plan.droppedIds) {
+      core.push(stmt(db, "UPDATE transactions SET status = 'dropped', updated_at = ? WHERE id = ?", nowIso(), id));
+    }
+    core.push(stmt(db, "DELETE FROM staged_bank WHERE account_id = ?", accountId));
+    for (const row of plan.staged) {
+      core.push(
+        stmt(
+          db,
+          "INSERT INTO staged_bank (id, account_id, simplefin_id, posted_on, amount_cents, payee, first_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
+          nid(),
+          row.accountId,
+          row.simplefinId,
+          row.date,
+          row.amountCents,
+          row.payee,
+          nowIso(),
+        ),
+      );
+    }
+    place(core);
     for (const row of plan.inserts) {
       const id = nid();
       const stamp = nowIso();
-      inserted.push({ id, index: statements.length, payee: row.payee, status: row.status });
-      statements.push(
+      const at = place([
         stmt(
           db,
           `INSERT OR IGNORE INTO transactions
@@ -364,48 +456,24 @@ async function applyFeed(env: AppEnv, accounts: SfAccount[], settings: Settings,
           stamp,
           stamp,
         ),
-      );
-    }
-    for (const patch of plan.patches) {
-      const sets: string[] = [];
-      const binds: (string | number | null)[] = [];
-      for (const [key, value] of Object.entries(patch.set)) {
-        const column = PATCH_COLUMNS[key];
-        if (!column) continue;
-        sets.push(`${column} = ?`);
-        binds.push(value ?? null);
-      }
-      if (sets.length) {
-        sets.push("updated_at = ?");
-        binds.push(nowIso(), patch.id);
-        statements.push(stmt(db, `UPDATE transactions SET ${sets.join(", ")} WHERE id = ?`, ...binds));
-      }
-    }
-    for (const id of plan.droppedIds) {
-      statements.push(stmt(db, "UPDATE transactions SET status = 'dropped', updated_at = ? WHERE id = ?", nowIso(), id));
-    }
-    statements.push(stmt(db, "DELETE FROM staged_bank WHERE account_id = ?", accountId));
-    for (const row of plan.staged) {
-      statements.push(
-        stmt(
-          db,
-          "INSERT INTO staged_bank (id, account_id, simplefin_id, posted_on, amount_cents, payee, first_seen_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-          nid(),
-          row.accountId,
-          row.simplefinId,
-          row.date,
-          row.amountCents,
-          row.payee,
-          nowIso(),
-        ),
-      );
+      ]);
+      inserted.push({ id, ...at, payee: row.payee, status: row.status });
     }
   }
-  const changes = await runBatch(db, statements);
+  const changes: number[][] = [];
+  let failure: unknown = null;
+  for (const chunk of chunks) {
+    try {
+      changes.push(await runBatch(db, chunk));
+    } catch (error) {
+      failure = error;
+      break;
+    }
+  }
   let created = 0;
   const freshIds: string[] = [];
   for (const row of inserted) {
-    if (!changes[row.index]) continue;
+    if (!changes[row.chunk]?.[row.index]) continue;
     created += 1;
     freshIds.push(row.id);
     if (row.status === "posted" && isReturnOrFee(row.payee)) {
@@ -421,6 +489,10 @@ async function applyFeed(env: AppEnv, accounts: SfAccount[], settings: Settings,
     }
   }
   await linkFreshTransfers(db, freshIds);
+  if (failure) {
+    log("sync_partial", { chunks: chunks.length, committed: changes.length, rows_new: created });
+    throw new FeedWriteError(failure);
+  }
   return created;
 }
 
@@ -433,12 +505,27 @@ const PATCH_COLUMNS: Record<string, string> = {
   categoryId: "category_id",
 };
 
-/** Finds or plans the Penny account for one feed account. Writes are added to `statements`, not run. */
-async function planFeedAccount(db: D1Database, account: SfAccount, claimed: Set<string>, statements: D1PreparedStatement[]): Promise<string> {
+interface KnownAccount {
+  id: string;
+  simplefin_id: string | null;
+  name: string;
+}
+
+/**
+ * Finds or plans the Penny account for one feed account, from accounts read once for the pull.
+ * Writes are added to `statements`, not run.
+ */
+function planFeedAccount(
+  db: D1Database,
+  account: SfAccount,
+  known: KnownAccount[],
+  claimed: Set<string>,
+  statements: D1PreparedStatement[],
+): string {
   const balance = parseMoney(account.balance ?? "0") ?? 0;
   const available = account["available-balance"] ? parseMoney(account["available-balance"] ?? "") : null;
   const balanceAt = account["balance-date"] ? new Date(account["balance-date"] * 1000).toISOString() : nowIso();
-  const existing = await first<{ id: string }>(db, "SELECT id FROM accounts WHERE simplefin_id = ?", account.id ?? "");
+  const existing = known.find((row) => row.simplefin_id === (account.id ?? ""));
   if (existing) {
     claimed.add(existing.id);
     statements.push(
@@ -454,9 +541,8 @@ async function planFeedAccount(db: D1Database, account: SfAccount, claimed: Set<
     );
     return existing.id;
   }
-  const named = (
-    await all<{ id: string }>(db, "SELECT id FROM accounts WHERE simplefin_id IS NULL AND lower(name) = lower(?)", account.name ?? "")
-  ).filter((row) => !claimed.has(row.id));
+  const wanted = (account.name ?? "").toLowerCase();
+  const named = known.filter((row) => row.simplefin_id === null && row.name.toLowerCase() === wanted && !claimed.has(row.id));
   if (named.length === 1) {
     claimed.add(named[0].id);
     statements.push(
@@ -701,12 +787,32 @@ async function markPaidFromBank(db: D1Database, today: string, settings: Setting
   await runChunked(db, statements);
 }
 
-export async function dispatchAlerts(env: AppEnv, reason: "sync" | "afternoon" | "morning"): Promise<void> {
-  const settings = await loadSettings(env.DB);
+interface AlertSummary {
+  id: string;
+  label: string;
+  lowestCents: number;
+  moveCents: number;
+  kind: ReturnType<typeof shortfallKind>;
+  billName: string | null;
+  billAmount: number | null;
+  balance: number;
+  asOf: string | null;
+  draft: string;
+}
+
+/** What every alert in one run looks at: read once per run and shared (see runScheduled). */
+export interface AlertState {
+  settings: Settings;
+  today: string;
+  summaries: AlertSummary[];
+  stale: Awaited<ReturnType<typeof staleState>>;
+}
+
+export async function loadAlertState(db: D1Database, settings: Settings): Promise<AlertState> {
   const today = todayIn(settings.timezone);
-  const info = await balances(env.DB, settings);
-  const occurrences = await forecastEvents(env.DB, today, settings.forecastDays, settings);
-  const summaries: { id: string; label: string; lowestCents: number; moveCents: number; kind: ReturnType<typeof shortfallKind>; billName: string | null; billAmount: number | null; balance: number; asOf: string | null; draft: string }[] = [];
+  const info = await balances(db, settings);
+  const occurrences = await forecastEvents(db, today, settings.forecastDays, settings);
+  const summaries: AlertSummary[] = [];
   for (const account of info.accounts) {
     if (account.kind !== "on_budget") continue;
     const events = occurrences.filter((row) => row.accountId === account.id);
@@ -729,7 +835,11 @@ export async function dispatchAlerts(env: AppEnv, reason: "sync" | "afternoon" |
       draft: window.lowestDate,
     });
   }
-  const stale = await staleState(env.DB);
+  return { settings, today, summaries, stale: await staleState(db) };
+}
+
+export async function dispatchAlerts(env: AppEnv, reason: "sync" | "afternoon" | "morning", loaded?: AlertState): Promise<void> {
+  const { settings, today, summaries, stale } = loaded ?? (await loadAlertState(env.DB, await loadSettings(env.DB)));
   for (const account of summaries) {
     if (!account.kind || account.moveCents <= 0) continue;
     if (!shouldSendShortfall(account.kind, reason)) continue;
@@ -766,17 +876,15 @@ export async function dispatchAlerts(env: AppEnv, reason: "sync" | "afternoon" |
   }
 }
 
-async function dispatchHealth(env: AppEnv): Promise<void> {
-  const settings = await loadSettings(env.DB);
-  const state = await staleState(env.DB);
-  if (!state.stale) return;
-  const today = todayIn(settings.timezone);
-  const body = state.reason === "failures"
+async function dispatchHealth(env: AppEnv, loaded?: AlertState): Promise<void> {
+  const state = loaded ?? (await loadAlertState(env.DB, await loadSettings(env.DB)));
+  if (!state.stale.stale) return;
+  const body = state.stale.reason === "failures"
     ? "I can't confirm the bank data is current. Two pulls in a row failed."
     : "I can't confirm the bank data is current. The last good pull is more than 30 hours old.";
   await raise(env, {
     kind: "stale_data",
-    key: `stale|${today}|${state.reason}`,
+    key: `stale|${state.today}|${state.stale.reason}`,
     amount: 0,
     accountId: null,
     body,
