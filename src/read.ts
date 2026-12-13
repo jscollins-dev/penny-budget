@@ -1,0 +1,502 @@
+import { addDays, daysBetween, zonedParts } from "./domain/dates";
+import { categoryAvailable, coverSuggestions, isEditableMonth, readyToAssign, type CategoryMath } from "./domain/money";
+import { planTransfers, staleManualIds, uncoveredManualCents, workingBalanceCents, type LedgerTx } from "./domain/sync";
+import { projectBalance, shortfallCents, windowLowest, type ForecastEvent } from "./domain/forecast";
+import { shortfallKind } from "./domain/alerts";
+import { all, first } from "./db";
+import { loadSettings, type Settings } from "./settings";
+
+export interface AccountRow {
+  id: string;
+  name: string;
+  label: string;
+  owner_name: string;
+  kind: "on_budget" | "tracking";
+  source: "simplefin" | "manual";
+  simplefin_id: string | null;
+  balance_cents: number;
+  available_cents: number | null;
+  balance_at: string | null;
+  last_sync_at: string | null;
+  hidden: number;
+}
+
+interface TxRow {
+  id: string;
+  account_id: string;
+  posted_on: string;
+  amount_cents: number;
+  payee: string;
+  memo: string;
+  category_id: string | null;
+  status: LedgerTx["status"];
+  source: LedgerTx["source"];
+  simplefin_id: string | null;
+}
+
+export interface BalanceInfo {
+  accounts: AccountRow[];
+  balance: Map<string, number>;
+  pending: Map<string, number>;
+  asOf: string | null;
+}
+
+export async function balances(db: D1Database, settings: Settings): Promise<BalanceInfo> {
+  const accounts = await all<AccountRow>(db, "SELECT * FROM accounts ORDER BY created_at");
+  const ledgers = await all<{ account_id: string; cents: number }>(
+    db,
+    "SELECT account_id, SUM(amount_cents) AS cents FROM transactions WHERE status IN ('pending', 'posted') GROUP BY account_id",
+  );
+  const manuals = await all<{ id: string; account_id: string; posted_on: string; amount_cents: number }>(
+    db,
+    "SELECT id, account_id, posted_on, amount_cents FROM transactions WHERE source = 'manual' AND status = 'pending'",
+  );
+  const bankLike = await all<{ account_id: string; posted_on: string; amount_cents: number }>(
+    db,
+    `SELECT account_id, posted_on, amount_cents FROM transactions WHERE source = 'bank' AND status IN ('pending', 'posted')
+     UNION ALL SELECT account_id, posted_on, amount_cents FROM staged_bank`,
+  );
+  const kept = await all<{ manual_id: string }>(db, "SELECT manual_id FROM match_decisions");
+  const pendingRows = await all<{ account_id: string; n: number }>(
+    db,
+    "SELECT account_id, COUNT(*) AS n FROM transactions WHERE status = 'pending' GROUP BY account_id",
+  );
+  const ledger = new Map(ledgers.map((row) => [row.account_id, row.cents]));
+  const keepBoth = new Set(kept.map((row) => row.manual_id));
+  const balance = new Map<string, number>();
+  for (const account of accounts) {
+    const pendingManuals = manuals.filter((row) => row.account_id === account.id);
+    const extra = uncoveredManualCents(
+      pendingManuals.map((row) => ({
+        id: row.id,
+        accountId: row.account_id,
+        amountCents: row.amount_cents,
+        date: row.posted_on,
+      })),
+      bankLike
+        .filter((row) => row.account_id === account.id)
+        .map((row) => ({ accountId: row.account_id, amountCents: row.amount_cents, date: row.posted_on })),
+      settings.matchWindowDays,
+      keepBoth,
+    );
+    balance.set(
+      account.id,
+      workingBalanceCents({
+        source: account.source,
+        availableCents: account.available_cents,
+        ledgerCents: ledger.get(account.id) ?? 0,
+        pendingManualCents: extra,
+      }),
+    );
+  }
+  const stamps = accounts
+    .filter((account) => account.kind === "on_budget" && account.source === "simplefin" && account.balance_at)
+    .map((account) => account.balance_at as string)
+    .sort();
+  return {
+    accounts,
+    balance,
+    pending: new Map(pendingRows.map((row) => [row.account_id, row.n])),
+    asOf: stamps[0] ?? null,
+  };
+}
+
+export interface CategoryView {
+  id: string;
+  groupId: string;
+  group: string;
+  name: string;
+  hidden: boolean;
+  targetNote: string;
+  assignedCents: number;
+  activityCents: number;
+  availableCents: number;
+}
+
+export interface BudgetModel {
+  month: string;
+  todayMonth: string;
+  editable: boolean;
+  readyToAssignCents: number;
+  asOf: string | null;
+  groups: {
+    id: string;
+    name: string;
+    categories: (CategoryView & { suggestions: { id: string; name: string }[] })[];
+  }[];
+  onBudgetCents: number;
+}
+
+export async function computeBudget(db: D1Database, month: string, today: string): Promise<BudgetModel> {
+  const settings = await loadSettings(db);
+  const meta = await first<{ cutover_on: string | null; cutover_month: string | null }>(
+    db,
+    "SELECT cutover_on, cutover_month FROM app_meta WHERE id = 1",
+  );
+  const info = await balances(db, settings);
+  const categories = await all<{
+    id: string;
+    group_id: string;
+    name: string;
+    sort_order: number;
+    hidden: number;
+    target_note: string;
+    group_name: string;
+    group_sort: number;
+    group_hidden: number;
+    opening_cents: number | null;
+    imported_assigned_cents: number | null;
+  }>(
+    db,
+    `SELECT c.id, c.group_id, c.name, c.sort_order, c.hidden, c.target_note,
+            g.name AS group_name, g.sort_order AS group_sort, g.hidden AS group_hidden,
+            o.available_cents AS opening_cents, o.imported_assigned_cents
+     FROM categories c
+     JOIN category_groups g ON g.id = c.group_id
+     LEFT JOIN opening_balances o ON o.category_id = c.id
+     ORDER BY g.sort_order, c.sort_order, c.name`,
+  );
+  const assignmentRows = await all<{ category_id: string; month: string; assigned_cents: number }>(
+    db,
+    "SELECT category_id, month, assigned_cents FROM monthly_assignments",
+  );
+  const activityRows = await all<{ category_id: string; month: string; cents: number }>(
+    db,
+    `SELECT category_id, substr(posted_on, 1, 7) AS month, SUM(amount_cents) AS cents
+     FROM transactions
+     WHERE category_id IS NOT NULL AND status IN ('pending', 'posted') AND posted_on >= ?
+     GROUP BY category_id, substr(posted_on, 1, 7)`,
+    meta?.cutover_on ?? "0000-01-01",
+  );
+  const views: CategoryView[] = categories.map((row) => {
+    const math: CategoryMath = {
+      openingCents: row.opening_cents ?? 0,
+      importedAssignedCents: row.imported_assigned_cents ?? 0,
+      openingMonth: row.opening_cents === null ? null : meta?.cutover_month ?? null,
+      assignments: {},
+      activity: {},
+    };
+    for (const assignment of assignmentRows) {
+      if (assignment.category_id === row.id) math.assignments[assignment.month] = assignment.assigned_cents;
+    }
+    for (const activity of activityRows) {
+      if (activity.category_id === row.id) math.activity[activity.month] = activity.cents;
+    }
+    return {
+      id: row.id,
+      groupId: row.group_id,
+      group: row.group_name,
+      name: row.name,
+      hidden: row.hidden === 1 || row.group_hidden === 1,
+      targetNote: row.target_note,
+      assignedCents: math.assignments[month] ?? 0,
+      activityCents: math.activity[month] ?? 0,
+      availableCents: categoryAvailable(math, month),
+    };
+  });
+  let onBudget = 0;
+  for (const account of info.accounts) {
+    if (account.kind === "on_budget") onBudget += info.balance.get(account.id) ?? 0;
+  }
+  const suggestions = views.map((cat) => ({ id: cat.id, name: cat.name, availableCents: cat.availableCents }));
+  const groups: BudgetModel["groups"] = [];
+  for (const cat of views) {
+    if (cat.hidden && cat.availableCents === 0 && cat.assignedCents === 0 && cat.activityCents === 0) continue;
+    let group = groups.find((item) => item.id === cat.groupId);
+    if (!group) {
+      group = { id: cat.groupId, name: cat.group, categories: [] };
+      groups.push(group);
+    }
+    group.categories.push({
+      ...cat,
+      suggestions: coverSuggestions(suggestions, cat.id).map((item) => ({ id: item.id, name: item.name })),
+    });
+  }
+  return {
+    month,
+    todayMonth: today.slice(0, 7),
+    editable: isEditableMonth(month, today.slice(0, 7)),
+    readyToAssignCents: readyToAssign(
+      onBudget,
+      views.map((cat) => cat.availableCents),
+    ),
+    asOf: info.asOf,
+    groups,
+    onBudgetCents: onBudget,
+  };
+}
+
+export interface ReviewItem {
+  kind: "uncategorized" | "match" | "stale" | "transfer" | "dropped" | "sync";
+  title: string;
+  detail: string;
+  amountCents: number | null;
+  targetId?: string | null;
+  forms: { action: string; label: string; fields: Record<string, string> }[];
+}
+
+export async function reviewItems(db: D1Database, today: string): Promise<ReviewItem[]> {
+  const settings = await loadSettings(db);
+  const accounts = await all<AccountRow>(db, "SELECT * FROM accounts");
+  const label = new Map(accounts.map((account) => [account.id, account.label]));
+  const txs = await all<TxRow>(
+    db,
+    "SELECT id, account_id, posted_on, amount_cents, payee, memo, category_id, status, source, simplefin_id FROM transactions",
+  );
+  const staged = await all<{ account_id: string; simplefin_id: string; posted_on: string; amount_cents: number; payee: string }>(
+    db,
+    "SELECT account_id, simplefin_id, posted_on, amount_cents, payee FROM staged_bank",
+  );
+  const decisions = await all<{ manual_id: string; simplefin_id: string }>(
+    db,
+    "SELECT manual_id, simplefin_id FROM match_decisions",
+  );
+  const dismissed = await all<{ target_id: string; kind: string }>(db, "SELECT target_id, kind FROM review_dismissals");
+  const links = await all<{ outflow_id: string; inflow_id: string }>(db, "SELECT outflow_id, inflow_id FROM transfers");
+  const linked = new Set<string>();
+  for (const link of links) {
+    linked.add(link.outflow_id);
+    linked.add(link.inflow_id);
+  }
+  const dismissedKey = new Set(dismissed.map((row) => `${row.kind}|${row.target_id}`));
+  const items: ReviewItem[] = [];
+
+  for (const tx of txs) {
+    if (tx.category_id || linked.has(tx.id)) continue;
+    if (tx.source !== "bank" && tx.source !== "manual") continue;
+    if (tx.status !== "pending" && tx.status !== "posted") continue;
+    if (dismissedKey.has(`uncategorized|${tx.id}`)) continue;
+    const inflow = tx.amount_cents > 0;
+    items.push({
+      kind: "uncategorized",
+      title: inflow ? "Income is in Ready to Assign" : "This outflow has no category",
+      detail: `${tx.posted_on} · ${tx.payee || "No payee"} · ${label.get(tx.account_id) ?? "Account"}`,
+      amountCents: tx.amount_cents,
+      targetId: tx.id,
+      forms: inflow
+        ? [{ action: "/review/dismiss", label: "Leave in Ready to Assign", fields: { kind: "uncategorized", target_id: tx.id } }]
+        : [{ action: "/review/dismiss", label: "Hide for now", fields: { kind: "uncategorized", target_id: tx.id } }],
+    });
+  }
+
+  for (const row of staged) {
+    const manuals = txs.filter(
+      (tx) =>
+        tx.source === "manual" &&
+        tx.status === "pending" &&
+        tx.account_id === row.account_id &&
+        tx.amount_cents === row.amount_cents &&
+        Math.abs(daysBetween(tx.posted_on, row.posted_on)) <= settings.matchWindowDays &&
+        !decisions.some((decision) => decision.manual_id === tx.id && decision.simplefin_id === row.simplefin_id),
+    );
+    if (manuals.length === 0) continue;
+    items.push({
+      kind: "match",
+      title: "A bank line matches more than one entry",
+      detail: `${row.posted_on} · ${row.payee} · ${label.get(row.account_id) ?? "Account"}`,
+      amountCents: row.amount_cents,
+      forms: manuals.flatMap((manual) => [
+        {
+          action: "/review/match",
+          label: `Match ${manual.posted_on} ${manual.payee || "entry"}`,
+          fields: { manual_id: manual.id, simplefin_id: row.simplefin_id },
+        },
+        {
+          action: "/review/keep",
+          label: `Keep ${manual.posted_on} as its own entry`,
+          fields: { manual_id: manual.id, simplefin_id: row.simplefin_id },
+        },
+      ]),
+    });
+  }
+
+  const ledger: LedgerTx[] = txs.map((tx) => ({
+    id: tx.id,
+    accountId: tx.account_id,
+    date: tx.posted_on,
+    amountCents: tx.amount_cents,
+    payee: tx.payee,
+    status: tx.status,
+    source: tx.source,
+    simplefinId: tx.simplefin_id,
+    categoryId: tx.category_id,
+  }));
+  for (const id of staleManualIds(ledger, today, settings.staleManualDays, new Set())) {
+    if (dismissedKey.has(`stale|${id}`)) continue;
+    const tx = txs.find((row) => row.id === id);
+    if (!tx) continue;
+    items.push({
+      kind: "stale",
+      title: "A manual entry has not matched",
+      detail: `${tx.posted_on} · ${tx.payee || "No payee"} · ${label.get(tx.account_id) ?? "Account"}`,
+      amountCents: tx.amount_cents,
+      forms: [{ action: "/review/dismiss", label: "Leave it pending", fields: { kind: "stale", target_id: id } }],
+    });
+  }
+
+  for (const tx of txs) {
+    if (tx.status !== "dropped" || dismissedKey.has(`dropped|${tx.id}`)) continue;
+    items.push({
+      kind: "dropped",
+      title: "A pending bank line disappeared",
+      detail: `${tx.posted_on} · ${tx.payee || "No payee"} · ${label.get(tx.account_id) ?? "Account"}`,
+      amountCents: tx.amount_cents,
+      forms: [{ action: "/review/dismiss", label: "Noted", fields: { kind: "dropped", target_id: tx.id } }],
+    });
+  }
+
+  const onBudget = new Set(accounts.filter((account) => account.kind === "on_budget").map((account) => account.id));
+  const pool = ledger.filter((tx) => !tx.categoryId && (tx.status === "pending" || tx.status === "posted") && !linked.has(tx.id));
+  const transfers = planTransfers({
+    freshIds: pool.filter((tx) => tx.amountCents < 0).map((tx) => tx.id),
+    pool,
+    onBudget,
+    linked,
+    windowDays: 3,
+  });
+  for (const suggestion of transfers.review) {
+    if (dismissedKey.has(`transfer|${suggestion.id}`)) continue;
+    const tx = txs.find((row) => row.id === suggestion.id);
+    if (!tx) continue;
+    items.push({
+      kind: "transfer",
+      title: "This might be a transfer",
+      detail: `${tx.posted_on} · ${tx.payee || "No payee"} · ${label.get(tx.account_id) ?? "Account"}`,
+      amountCents: tx.amount_cents,
+      forms: [
+        ...suggestion.candidateIds.map((candidateId) => {
+          const other = txs.find((row) => row.id === candidateId);
+          const outflow = tx.amount_cents < 0 ? tx.id : candidateId;
+          const inflow = tx.amount_cents < 0 ? candidateId : tx.id;
+          return {
+            action: "/review/link",
+            label: `Link with ${other?.posted_on ?? "the other side"} ${other?.payee || ""}`.trim(),
+            fields: { outflow_id: outflow, inflow_id: inflow },
+          };
+        }),
+        { action: "/review/dismiss", label: "Not a transfer", fields: { kind: "transfer", target_id: tx.id } },
+      ],
+    });
+  }
+  for (const pair of transfers.auto) {
+    const outflow = txs.find((row) => row.id === pair[0]);
+    const inflow = txs.find((row) => row.id === pair[1]);
+    if (!outflow || !inflow) continue;
+    const key = outflow.amount_cents < 0 ? outflow.id : inflow.id;
+    if (dismissedKey.has(`transfer|${key}`)) continue;
+    items.push({
+      kind: "transfer",
+      title: "These two lines look like one transfer",
+      detail: `${label.get(outflow.account_id) ?? "Account"} and ${label.get(inflow.account_id) ?? "Account"}`,
+      amountCents: outflow.amount_cents,
+      forms: [
+        {
+          action: "/review/link",
+          label: "Link them",
+          fields: {
+            outflow_id: outflow.amount_cents < 0 ? outflow.id : inflow.id,
+            inflow_id: outflow.amount_cents < 0 ? inflow.id : outflow.id,
+          },
+        },
+        { action: "/review/dismiss", label: "Not a transfer", fields: { kind: "transfer", target_id: key } },
+      ],
+    });
+  }
+
+  const failed = await first<{ id: string; error_code: string | null; started_at: string }>(
+    db,
+    "SELECT id, error_code, started_at FROM sync_runs WHERE simplefin_request = 1 AND ok = 0 ORDER BY started_at DESC LIMIT 1",
+  );
+  if (failed && !dismissedKey.has(`sync|${failed.id}`)) {
+    items.push({
+      kind: "sync",
+      title: "The last bank pull did not finish",
+      detail: `${failed.started_at} · ${failed.error_code ?? "error"}`,
+      amountCents: null,
+      forms: [{ action: "/review/dismiss", label: "Noted", fields: { kind: "sync", target_id: failed.id } }],
+    });
+  }
+  return items;
+}
+
+export interface ProjectionView {
+  accountId: string;
+  label: string;
+  startCents: number;
+  asOf: string | null;
+  days: { date: string; endCents: number; lowCents: number; events: ForecastEvent[] }[];
+  lowestCents: number;
+  lowestDate: string;
+  moveCents: number;
+  kind: ReturnType<typeof shortfallKind>;
+  billName: string | null;
+  billAmountCents: number | null;
+}
+
+export async function projections(db: D1Database, today: string, dayCount: number): Promise<ProjectionView[]> {
+  const settings = await loadSettings(db);
+  const info = await balances(db, settings);
+  const end = addDays(today, dayCount - 1);
+  const rows = await all<{
+    occurs_on: string;
+    amount_cents: number;
+    status: ForecastEvent["status"];
+    name: string;
+    direction: "outflow" | "income";
+    account_id: string | null;
+  }>(
+    db,
+    `SELECT o.occurs_on, o.amount_cents, o.status, b.name, b.direction, b.account_id
+     FROM bill_occurrences o JOIN bills b ON b.id = o.bill_id
+     WHERE o.occurs_on >= ? AND o.occurs_on <= ?`,
+    today,
+    end,
+  );
+  const views: ProjectionView[] = [];
+  for (const account of info.accounts) {
+    if (account.kind !== "on_budget") continue;
+    const events: ForecastEvent[] = rows
+      .filter((row) => row.account_id === account.id)
+      .map((row) => ({
+        date: row.occurs_on,
+        name: row.name,
+        amountCents: row.amount_cents,
+        direction: row.direction,
+        status: row.status,
+      }));
+    const projection = projectBalance(info.balance.get(account.id) ?? 0, today, dayCount, events);
+    const window = windowLowest(projection, today, dayCount - 1);
+    const move = shortfallCents(window.lowestCents, settings.cushionCents);
+    const lowDay = projection.days.find((day) => day.date === window.lowestDate);
+    const bill = lowDay?.events
+      .filter((event) => event.direction === "outflow" && (event.status === "expected" || event.status === "late"))
+      .sort((a, b) => b.amountCents - a.amountCents)[0];
+    views.push({
+      accountId: account.id,
+      label: account.label,
+      startCents: info.balance.get(account.id) ?? 0,
+      asOf: account.balance_at,
+      days: projection.days,
+      lowestCents: window.lowestCents,
+      lowestDate: window.lowestDate,
+      moveCents: move,
+      kind: move > 0 ? shortfallKind(today, window.lowestDate, settings.headsUpDays) : null,
+      billName: bill?.name ?? null,
+      billAmountCents: bill?.amountCents ?? null,
+    });
+  }
+  return views;
+}
+
+export function todayIn(timeZone: string, now = new Date()): string {
+  return zonedParts(now, timeZone).date;
+}
+
+export async function requestsSince(db: D1Database, iso: string): Promise<number> {
+  const row = await first<{ n: number }>(
+    db,
+    "SELECT COUNT(*) AS n FROM sync_runs WHERE simplefin_request = 1 AND started_at > ?",
+    iso,
+  );
+  return row?.n ?? 0;
+}

@@ -1,0 +1,55 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "penny",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-13",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    }
+  },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    // The Worker checks auth, then serves static files itself.
+    "run_worker_first": true
+  },
+  "vars": {
+    // Deployed default. .dev.vars may set false for local development only.
+    "REQUIRE_ACCESS": "true"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "penny",
+      // Replace with the id from `wrangler d1 create penny`.
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "send_email": [
+    {
+      "name": "EMAIL"
+    }
+  ],
+  // Five crons is the Workers Free plan limit.
+  // :17 every hour is the SimpleFIN pull (the handler skips 2:17 AM Central).
+  // 13:00 and 14:00 UTC cover 8:00 AM Central across daylight saving.
+  // 21:00 and 22:00 UTC cover 4:00 PM Central across daylight saving.
+  "triggers": {
+    "crons": [
+      "17 * * * *",
+      "0 13 * * *",
+      "0 14 * * *",
+      "0 21 * * *",
+      "0 22 * * *"
+    ]
+  }
+}

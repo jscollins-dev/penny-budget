@@ -1,3 +1,229 @@
 # Penny
 
-A small, self-hosted envelope budget on Cloudflare. Give every dollar a job.
+Penny is a small self-hosted envelope budget. Every dollar gets a job. It runs as one [Cloudflare Worker](https://developers.cloudflare.com/workers/) with a [D1](https://developers.cloudflare.com/d1/) database, and it is meant to be deployed by you, for you.
+
+Bank lines come in from [SimpleFIN](https://simplefin.org/). You assign income to categories, cover overspending, and see whether each account can pay its own bills. A shortfall under a cushion you choose (default $25) raises a push alert, with email as the backup.
+
+The screenshots below use the fake budget in `tools/seed-demo.sql`.
+
+![Budget, with Ready to Assign and an overspent Groceries category](docs/budget.png)
+
+![Two-week forecast, with a $15 shortfall on Household Checking](docs/bills.png)
+
+![Review, asking for a category on a pending cafe charge](docs/review.png)
+
+## What you can do
+
+- Budget the current month and the next one. Older months stay as they were.
+- Track on-budget and tracking accounts. SimpleFIN accounts and accounts you keep by hand.
+- Enter a pending transaction, categorize it, and let a later bank line match it.
+- See a per-account forecast for the next 14 days, or 45.
+- Get a heads-up when an account would drop below its cushion.
+- Install Penny on an iPhone home screen and turn on Web Push. Email covers the same alerts.
+- Call a JSON API with a token, so an assistant can read and write.
+
+v1 leaves out splits, reports, reconciliation, goals, multi-budget, and YNAB-style credit-card payment categories. A credit card is an ordinary account: spending it reduces Ready to Assign until you categorize the charge.
+
+## Money
+
+Amounts are integer cents. Ready to Assign is on-budget cash minus the available amount of every category, including categories that are overspent.
+
+During the month, overspending stays in that category and Ready to Assign does not move. At the next month, a negative available becomes zero, and Ready to Assign drops by that amount. Positive available carries forward.
+
+A transfer between two on-budget accounts is two linked lines and does not need a category. A transfer to a tracking account is spending and needs one. An outflow with no category reduces Ready to Assign until you give it a job.
+
+On the first import, a category's available is the balance brought over from YNAB. Later assignments and activity change it from there. The import script checks Penny against YNAB and stops if the current month does not match.
+
+## Forecast and alerts
+
+Each bill belongs to the account that pays it. A date marked "about" is planned `flex_days` early (default 2), and never before today while the real date is still ahead. Income is planned on its latest day, so a late paycheck cannot hide a shortfall. Same-day bills are applied before income.
+
+If the lowest balance in the alert window is under the cushion, the gap is rounded up to the next whole dollar. A $10 low with a $25 cushion asks you to move $15. The afternoon alert looks from today through the next few days (default 3). The morning alert repeats when today is still short. Push text names the bill and the amount. It does not name the account. Email and the dashboard can name the account. Penny does not store full account numbers.
+
+The hourly SimpleFIN pull is hard-capped at 23 requests in any rolling 24 hours. A quota response pauses pulls for 6 hours. Turning sync off in Settings stops pulls and alerts.
+
+## Self-hosting
+
+You need a Cloudflare account and a Node 22 machine for the one-time setup. Another person can deploy this; nothing here is tied to a particular domain or bank.
+
+### 1. Cloudflare and the database
+
+```bash
+git clone <this repo>
+cd penny
+npm ci
+npx wrangler login
+npx wrangler d1 create penny
+```
+
+Copy the database id into `wrangler.jsonc` (`d1_databases[0].database_id`). The committed id is a placeholder.
+
+```bash
+npm run db:migrate
+```
+
+That applies `migrations/` to the remote D1 database.
+
+### 2. Email
+
+In the Cloudflare dashboard, turn on [Email Routing](https://developers.cloudflare.com/email-routing/) for a domain you control. Verify the destination address. The Worker binding is named `EMAIL`.
+
+- `EMAIL_FROM` is the sender on that domain, such as `penny@example.com`.
+- `ALERT_EMAIL` is the verified destination.
+
+Leave either one unset and Penny skips email. Push still works.
+
+### 3. Cloudflare Access
+
+Create an Access application for the hostname you will deploy, and a policy that allows you. Copy the application's audience (AUD) tag.
+
+Penny checks `Cf-Access-Jwt-Assertion` on every request, including CSS, the service worker, and the API. `REQUIRE_ACCESS` is `"true"` in `wrangler.jsonc`. Leave it that way on a public deployment.
+
+### 4. Secrets
+
+Generate a Web Push key pair. The command prints three lines and writes nothing to disk.
+
+```bash
+npm run vapid
+```
+
+Set each secret with `npx wrangler secret put <NAME>`. Names only; values stay in Cloudflare.
+
+| Secret | What it is |
+| --- | --- |
+| `SIMPLEFIN_ACCESS_URL` | The SimpleFIN access URL. It already contains its own username and password. |
+| `CF_ACCESS_TEAM_DOMAIN` | Your Access team subdomain, such as `your-team`, or the full `your-team.cloudflareaccess.com` host. |
+| `CF_ACCESS_AUD` | The Access application audience tag. |
+| `VAPID_PUBLIC_KEY` | Public key from `npm run vapid`. |
+| `VAPID_PRIVATE_KEY` | Private key from `npm run vapid`. |
+| `VAPID_SUBJECT` | A `mailto:` address for the push service. |
+| `EMAIL_FROM` | Sender address on your Email Routing domain. |
+| `ALERT_EMAIL` | Verified destination for backup alerts. |
+
+`.dev.vars.example` lists the same names for local development. Copy it to `.dev.vars` and set `REQUIRE_ACCESS=false` only on your machine. Do not deploy that file.
+
+### 5. Deploy
+
+```bash
+npx wrangler deploy
+```
+
+The Worker has five cron triggers, which is the Workers Free plan limit.
+
+- `17 * * * *` pulls SimpleFIN. The handler skips 2:17 AM America/Chicago, so a normal day makes 23 attempts. The rolling cap refuses a 24th.
+- `0 13 * * *` and `0 14 * * *` cover 8:00 AM Central across daylight saving. The handler runs only when the Central hour is 8.
+- `0 21 * * *` and `0 22 * * *` cover 4:00 PM Central the same way.
+
+### 6. SimpleFIN
+
+Connect your banks in SimpleFIN and exchange the setup token for an access URL. Put that URL in `SIMPLEFIN_ACCESS_URL`, then deploy again or update the secret and use **Refresh now** on Settings.
+
+Penny links a feed account when the SimpleFIN id is already saved, or when exactly one account name matches. Otherwise it creates an on-budget account. If that duplicates an account you imported, open the new account and move the feed onto the imported one.
+
+### 7. iPhone home screen and push
+
+Web Push on iOS needs the installed app, iOS 16.4 or later.
+
+1. In Safari, open the Access hostname and sign in.
+2. Share, then **Add to Home Screen**.
+3. Open Penny from the home screen icon, not from the Safari tab.
+4. Settings, **Turn on alerts**, then allow notifications.
+5. **Send a test alert** to confirm push or email.
+
+The service worker shows a notification and does not cache the budget.
+
+### 8. An assistant
+
+Settings, **Create token**, role **Read and write** or **Read**. Penny shows the `penny_...` secret once and stores only its hash.
+
+Calls from outside a browser also need Cloudflare Access. Create an Access service token for the application. Access checks `CF-Access-Client-Id` and `CF-Access-Client-Secret` and forwards `Cf-Access-Jwt-Assertion`. Send the Penny token as `Authorization: Bearer penny_...`. A read token can GET. Writing returns 403.
+
+There is no AI in the app. The API is there so a tool you run can read and write.
+
+## API
+
+All routes are under `/api`. Responses are JSON. Writes expect `application/json`.
+
+| Method | Path | |
+| --- | --- | --- |
+| GET | `/api/health` | Liveness. |
+| GET | `/api/budget?month=YYYY-MM` | Ready to Assign, categories, activity, available. |
+| POST | `/api/budget/assign` | `{ category_id, month, assigned_cents }` |
+| POST | `/api/budget/move` | `{ from_category_id, to_category_id, month, amount_cents }` |
+| GET | `/api/accounts` | Balances. |
+| POST | `/api/accounts` | Create an account. |
+| PATCH | `/api/accounts/:id` | Rename, hide, or set a SimpleFIN id. |
+| POST | `/api/accounts/:id/balance` | Adjust a manual account. |
+| POST | `/api/accounts/:id/link` | Move a feed onto another account. |
+| GET | `/api/accounts/:id/transactions` | Recent lines. |
+| POST | `/api/transactions` | Add a manual line. |
+| POST | `/api/transactions/:id/category` | `{ category_id }` |
+| DELETE | `/api/transactions/:id` | Delete a pending manual line. |
+| POST | `/api/transfers` | Record or link a transfer. |
+| GET | `/api/bills` | Bills. |
+| POST | `/api/bills` | Create one. |
+| PATCH | `/api/bills/:id` | Update one. |
+| GET | `/api/forecast?days=14` | Per-account projection. |
+| GET | `/api/review` | Items waiting on you. |
+| POST | `/api/review/match` | `{ manual_id, simplefin_id }` |
+| POST | `/api/review/keep-both` | Same body. Remembered so it will not auto-match. |
+| POST | `/api/review/dismiss` | `{ kind, target_id }` |
+| GET | `/api/alerts` | Recent alerts. |
+| POST | `/api/alerts/:id/resolve` | Mark one done. |
+| GET | `/api/settings` | Current settings. |
+| PATCH | `/api/settings` | Known keys only, such as `cushion_cents`. |
+| POST | `/api/sync` | Pull SimpleFIN now. Counts against the cap. |
+| GET | `/api/sync/runs` | Recent pulls. |
+| GET | `/api/push/public-key` | VAPID public key. |
+| POST | `/api/push/subscribe` | `{ endpoint, keys: { p256dh, auth }, deviceLabel }` |
+| POST | `/api/push/unsubscribe` | `{ id }` |
+| GET | `/api/tokens` | Names and roles. No secrets. |
+| POST | `/api/tokens` | `{ name, role }` returns `{ token }` once. |
+| DELETE | `/api/tokens/:id` | Remove a token. |
+| GET | `/api/export` | JSON backup. Write role. Token hashes are omitted. |
+| GET | `/api/parity?month=YYYY-MM` | Figures the import script compares. |
+| POST | `/api/import/ynab` | One-time import. 409 if categories already exist. |
+| POST | `/api/import/ynab/assignments` | Update one month's assignments. |
+| GET | `/api/audit` | Recent actions, without before/after snapshots. |
+| POST | `/api/alerts/test` | Send a test alert. |
+
+## Import from YNAB
+
+The script reads a YNAB personal access token from the environment at runtime. It is never printed. It imports open accounts, current categories, current available balances, and this month's assignments. It does not import history.
+
+Create a write token in Penny first. Access must allow the machine that runs the script (a service token, as above).
+
+```bash
+YNAB_TOKEN='...' npm run import:ynab -- \
+  --api https://penny.example \
+  --penny-token 'penny_...'
+```
+
+Optional flags: `--budget-id`, `--month YYYY-MM`, `--assignments-only`.
+
+The script then GETs `/api/parity` and exits 1 if Ready to Assign, account balances, or category available and assigned amounts differ. YNAB stores milliunits. Penny converts them to cents, half away from zero.
+
+Credit-card payment categories come across as ordinary categories. Penny does not keep YNAB's credit-card envelope math, so a plan that depends on it can fail the parity check. That is the signal to look before you trust the import.
+
+## Local development
+
+```bash
+cp .dev.vars.example .dev.vars
+npm ci
+npm run db:migrate:local
+npx wrangler d1 execute penny --local --file=tools/seed-demo.sql
+npm run dev
+```
+
+Open `http://127.0.0.1:8787`. With `REQUIRE_ACCESS=false`, the dashboard is open on your machine as a local write actor. A `penny_...` token still restricts the role.
+
+```bash
+npm test
+npm run typecheck
+```
+
+Tests cover Ready to Assign, rollover, overspending, transfers, matching, the SimpleFIN cap, the forecast, and the shortfall rounding. `npm run typecheck` regenerates Worker types, then runs `tsc`. CI runs the tests, the typecheck, and `tools/secret-scan.sh`.
+
+## License
+
+MIT. Copyright (c) 2026 Jeremy Collins. See [LICENSE](LICENSE).

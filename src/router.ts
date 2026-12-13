@@ -1,0 +1,875 @@
+import { authenticate, issueToken, type Actor } from "./auth";
+import { parseMoney } from "./domain/cents";
+import { all, exec, first } from "./db";
+import type { AppEnv } from "./env";
+import { ERROR_TEXT, accountPage, accountsPage, billsPage, budgetPage, reviewPage, settingsPage, moneyInputValue } from "./html";
+import { rebuildForecast, runSimpleFinSync, sendTestAlert } from "./jobs";
+import { balances, computeBudget, projections, requestsSince, reviewItems, todayIn, type AccountRow } from "./read";
+import { loadSettings, putSetting } from "./settings";
+import {
+  adjustBalance,
+  categorize,
+  createAccount,
+  createBill,
+  createCategory,
+  createGroup,
+  createTransaction,
+  createTransfer,
+  deleteManual,
+  deleteSubscription,
+  dismissReview,
+  importAssignments,
+  importYnab,
+  keepBoth,
+  linkAccounts,
+  linkTransfer,
+  matchStaged,
+  moveMoney,
+  resolveAlert,
+  saveSubscription,
+  setAssignment,
+  skipOccurrence,
+  updateAccount,
+  type BillInput,
+} from "./write";
+
+const STATIC = /^\/(app\.css|app\.js|sw\.js|manifest\.webmanifest|icons\/[a-z0-9.-]+)$/;
+
+export async function route(request: Request, env: AppEnv): Promise<Response> {
+  const url = new URL(request.url);
+  if (request.method === "GET" && STATIC.test(url.pathname)) return asset(request, env, url.pathname);
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    const origin = request.headers.get("origin");
+    if (origin) {
+      let host = "";
+      try {
+        host = new URL(origin).host;
+      } catch {
+        return json({ error: "bad_origin" }, 403);
+      }
+      if (host !== url.host) return json({ error: "bad_origin" }, 403);
+    }
+  }
+  const auth = await authenticate(request, env, env.DB);
+  if (auth instanceof Response) return auth;
+  if (url.pathname.startsWith("/api/")) return api(request, env, auth, url);
+  return pages(request, env, auth, url);
+}
+
+async function asset(request: Request, env: AppEnv, pathname: string): Promise<Response> {
+  if ((env.REQUIRE_ACCESS ?? "true") === "true") {
+    const auth = await authenticate(request, env, env.DB);
+    if (auth instanceof Response) return auth;
+  }
+  const response = await env.ASSETS.fetch(request);
+  const headers = new Headers(response.headers);
+  headers.set("x-robots-tag", "noindex");
+  if (pathname === "/sw.js") {
+    headers.set("content-type", "application/javascript; charset=utf-8");
+    headers.set("cache-control", "no-cache");
+  }
+  if (pathname === "/manifest.webmanifest") headers.set("content-type", "application/manifest+json");
+  return new Response(response.body, { status: response.status, headers });
+}
+
+async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Promise<Response> {
+  const settings = await loadSettings(env.DB);
+  const today = todayIn(settings.timezone);
+  const vapid = env.VAPID_PUBLIC_KEY || null;
+  const note = ERROR_TEXT[url.searchParams.get("error") ?? ""] ?? null;
+  const path = url.pathname;
+
+  if (request.method === "GET" && path === "/") {
+    const month = url.searchParams.get("month") || today.slice(0, 7);
+    if (!/^\d{4}-\d{2}$/.test(month)) return redirect("/?error=bad_date");
+    const budget = await computeBudget(env.DB, month, today);
+    const waiting = (await reviewItems(env.DB, today)).length > 0;
+    return html(budgetPage({
+      budget,
+      waiting,
+      notice: note,
+      fromId: url.searchParams.get("from") ?? "",
+      toId: url.searchParams.get("to") ?? "",
+      timeZone: settings.timezone,
+      vapid,
+    }));
+  }
+  if (request.method === "POST" && path === "/budget/assign") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const form = await fields(request);
+    const amount = parseMoney(form.get("assigned") ?? "");
+    if (amount === null) return redirect(`/?month=${form.get("month")}&error=bad_amount`);
+    const result = await setAssignment(env.DB, actor.id, form.get("category_id") ?? "", form.get("month") ?? "", amount, today);
+    return redirect(`/?month=${form.get("month") ?? today.slice(0, 7)}${result.ok ? "" : `&error=${result.error}`}`);
+  }
+  if (request.method === "POST" && path === "/budget/move") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const form = await fields(request);
+    const amount = parseMoney(form.get("amount") ?? "");
+    const month = form.get("month") ?? today.slice(0, 7);
+    if (amount === null) return redirect(`/?month=${month}&error=bad_amount`);
+    const result = await moveMoney(env.DB, actor.id, form.get("from_id") ?? "", form.get("to_id") ?? "", month, amount, today);
+    return redirect(`/?month=${month}${result.ok ? "" : `&error=${result.error}`}`);
+  }
+  if (request.method === "POST" && path === "/groups") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const form = await fields(request);
+    const result = await createGroup(env.DB, actor.id, form.get("name") ?? "");
+    return redirect(result.ok ? "/" : `/?error=${result.error}`);
+  }
+  if (request.method === "POST" && path === "/categories") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const form = await fields(request);
+    const result = await createCategory(env.DB, actor.id, form.get("group_id") ?? "", form.get("name") ?? "");
+    return redirect(result.ok ? "/" : `/?error=${result.error}`);
+  }
+  if (request.method === "GET" && path === "/accounts") {
+    const info = await balances(env.DB, settings);
+    return html(accountsPage({
+      accounts: info.accounts.map((account) => ({
+        id: account.id,
+        label: account.label,
+        name: account.name,
+        kind: account.kind,
+        source: account.source,
+        balance: info.balance.get(account.id) ?? 0,
+        pending: info.pending.get(account.id) ?? 0,
+        asOf: account.balance_at,
+        hidden: account.hidden === 1,
+      })),
+      notice: note,
+      timeZone: settings.timezone,
+      vapid,
+    }));
+  }
+  const accountMatch = path.match(/^\/accounts\/([^/]+)$/);
+  if (request.method === "GET" && accountMatch) {
+    return html(await renderAccount(env, decodeURIComponent(accountMatch[1]), note, settings.timezone, vapid));
+  }
+  if (request.method === "POST" && path === "/accounts") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const form = await fields(request);
+    const kind = form.get("kind") === "tracking" ? "tracking" : "on_budget";
+    const result = await createAccount(env.DB, actor.id, {
+      name: form.get("name") ?? "",
+      label: form.get("label") ?? "",
+      ownerName: form.get("owner_name") ?? "",
+      kind,
+    });
+    return redirect(result.ok ? "/accounts" : `/accounts?error=${result.error}`);
+  }
+  const accountPost = path.match(/^\/accounts\/([^/]+)(?:\/(balance|link))?$/);
+  if (request.method === "POST" && accountPost) {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const id = decodeURIComponent(accountPost[1]);
+    const form = await fields(request);
+    if (accountPost[2] === "balance") {
+      const amount = parseMoney(form.get("balance") ?? "");
+      if (amount === null) return redirect(`/accounts/${id}?error=bad_amount`);
+      const result = await adjustBalance(env.DB, actor.id, id, amount, today);
+      return redirect(`/accounts/${id}${result.ok ? "" : `?error=${result.error}`}`);
+    }
+    if (accountPost[2] === "link") {
+      const result = await linkAccounts(env.DB, actor.id, id, form.get("target_id") ?? "");
+      return redirect(`/accounts/${form.get("target_id") || id}${result.ok ? "" : `?error=${result.error}`}`);
+    }
+    const result = await updateAccount(env.DB, actor.id, id, {
+      name: form.get("name") ?? "",
+      label: form.get("label") ?? "",
+      ownerName: form.get("owner_name") ?? "",
+      kind: form.get("kind") === "tracking" ? "tracking" : "on_budget",
+      simplefinId: form.get("simplefin_id") ?? "",
+      hidden: form.get("hidden") === "on",
+    });
+    return redirect(`/accounts/${id}${result.ok ? "" : `?error=${result.error}`}`);
+  }
+  if (request.method === "POST" && path === "/transactions") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const form = await fields(request);
+    const magnitude = parseMoney(form.get("amount") ?? "");
+    const accountId = form.get("account_id") ?? "";
+    if (magnitude === null) return redirect(`/accounts/${accountId}?error=bad_amount`);
+    const signed = form.get("direction") === "in" ? Math.abs(magnitude) : -Math.abs(magnitude);
+    const result = await createTransaction(env.DB, actor.id, {
+      accountId,
+      date: form.get("date") ?? "",
+      amountCents: signed,
+      payee: form.get("payee") ?? "",
+      memo: form.get("memo") ?? "",
+      categoryId: form.get("category_id") || null,
+    });
+    return redirect(`/accounts/${accountId}${result.ok ? "" : `?error=${result.error}`}`);
+  }
+  const categoryPost = path.match(/^\/transactions\/([^/]+)\/category$/);
+  if (request.method === "POST" && categoryPost) {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const form = await fields(request);
+    const id = decodeURIComponent(categoryPost[1]);
+    const tx = await first<{ account_id: string }>(env.DB, "SELECT account_id FROM transactions WHERE id = ?", id);
+    const result = await categorize(env.DB, actor.id, id, form.get("category_id") || null);
+    const back = form.get("next") === "review" ? "/review" : `/accounts/${tx?.account_id ?? ""}`;
+    return redirect(`${back}${result.ok ? "" : "?error=not_found"}`);
+  }
+  const deletePost = path.match(/^\/transactions\/([^/]+)\/delete$/);
+  if (request.method === "POST" && deletePost) {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const id = decodeURIComponent(deletePost[1]);
+    const tx = await first<{ account_id: string }>(env.DB, "SELECT account_id FROM transactions WHERE id = ?", id);
+    const result = await deleteManual(env.DB, actor.id, id);
+    return redirect(`/accounts/${tx?.account_id ?? ""}${result.ok ? "" : "?error=not_found"}`);
+  }
+  if (request.method === "POST" && path === "/transfers") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const form = await fields(request);
+    const amount = parseMoney(form.get("amount") ?? "");
+    const fromId = form.get("from_id") ?? "";
+    if (amount === null) return redirect(`/accounts/${fromId}?error=bad_amount`);
+    const result = await createTransfer(env.DB, actor.id, {
+      fromId,
+      toId: form.get("to_id") ?? "",
+      amountCents: Math.abs(amount),
+      date: form.get("date") ?? "",
+      payee: form.get("payee") ?? "",
+      categoryId: form.get("category_id") || null,
+    });
+    return redirect(`/accounts/${fromId}${result.ok ? "" : `?error=${result.error}`}`);
+  }
+  if (request.method === "GET" && path === "/bills") {
+    await rebuildForecast(env.DB);
+    const days = Number(url.searchParams.get("days") || settings.displayDays);
+    const showDays = days === 45 ? 45 : settings.displayDays;
+    const views = await projections(env.DB, today, showDays);
+    const bills = await billRows(env.DB);
+    const accounts = await all<{ id: string; label: string }>(env.DB, "SELECT id, label FROM accounts WHERE hidden = 0 ORDER BY name");
+    const categories = await all<{ id: string; name: string }>(env.DB, "SELECT id, name FROM categories WHERE hidden = 0 ORDER BY name");
+    const alerts = await all<{ id: string; body: string }>(
+      env.DB,
+      "SELECT id, body FROM alerts WHERE resolved_at IS NULL ORDER BY created_at DESC LIMIT 5",
+    );
+    return html(billsPage({
+      views: views.map((view) => ({ ...view, days: view.days.slice(0, showDays) })),
+      bills,
+      accounts,
+      categories,
+      alerts,
+      showDays,
+      notice: note,
+      timeZone: settings.timezone,
+      vapid,
+    }));
+  }
+  if (request.method === "POST" && path === "/bills") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const form = await fields(request);
+    const amount = parseMoney(form.get("amount") ?? "");
+    if (amount === null) return redirect("/bills?error=bad_amount");
+    const result = await createBill(env.DB, actor.id, billFromForm(form, Math.abs(amount)));
+    if (result.ok) await rebuildForecast(env.DB);
+    return redirect(result.ok ? "/bills" : `/bills?error=${result.error}`);
+  }
+  const skip = path.match(/^\/occurrences\/([^/]+)\/skip$/);
+  if (request.method === "POST" && skip) {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const result = await skipOccurrence(env.DB, actor.id, decodeURIComponent(skip[1]));
+    return redirect(result.ok ? "/bills" : "/bills?error=not_found");
+  }
+  if (request.method === "GET" && path === "/review") {
+    const categories = await all<{ id: string; name: string }>(env.DB, "SELECT id, name FROM categories WHERE hidden = 0 ORDER BY name");
+    return html(reviewPage({ items: await reviewItems(env.DB, today), categories, notice: note, vapid }));
+  }
+  if (request.method === "POST" && path === "/review/match") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const form = await fields(request);
+    const result = await matchStaged(env.DB, actor.id, form.get("manual_id") ?? "", form.get("simplefin_id") ?? "");
+    return redirect(result.ok ? "/review" : `/review?error=${result.error}`);
+  }
+  if (request.method === "POST" && path === "/review/keep") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const form = await fields(request);
+    const result = await keepBoth(env.DB, actor.id, form.get("manual_id") ?? "", form.get("simplefin_id") ?? "");
+    return redirect(result.ok ? "/review" : `/review?error=${result.error}`);
+  }
+  if (request.method === "POST" && path === "/review/link") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const form = await fields(request);
+    const result = await linkTransfer(env.DB, actor.id, form.get("outflow_id") ?? "", form.get("inflow_id") ?? "");
+    return redirect(result.ok ? "/review" : `/review?error=${result.error}`);
+  }
+  if (request.method === "POST" && path === "/review/dismiss") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const form = await fields(request);
+    await dismissReview(env.DB, actor.id, form.get("kind") ?? "", form.get("target_id") ?? "");
+    return redirect("/review");
+  }
+  if (request.method === "GET" && path === "/settings") {
+    return html(await renderSettings(env, settings, note, vapid, null));
+  }
+  if (request.method === "POST" && path === "/settings") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const form = await fields(request);
+    const cushion = parseMoney(form.get("cushion") ?? "");
+    if (cushion === null || cushion < 0) return redirect("/settings?error=bad_settings");
+    await putSetting(env.DB, "cushion_cents", String(cushion));
+    await putSetting(env.DB, "match_window_days", String(clamp(form.get("match_window_days"), 1, 14, 3)));
+    await putSetting(env.DB, "flex_days", String(clamp(form.get("flex_days"), 0, 10, 2)));
+    await putSetting(env.DB, "alert_hour", String(clamp(form.get("alert_hour"), 0, 23, 16)));
+    await putSetting(env.DB, "reminder_hour", String(clamp(form.get("reminder_hour"), 0, 23, 8)));
+    await putSetting(env.DB, "quiet_hour", String(clamp(form.get("quiet_hour"), 0, 23, 2)));
+    await putSetting(env.DB, "timezone", (form.get("timezone") || "America/Chicago").slice(0, 64));
+    await putSetting(env.DB, "sync_enabled", form.get("sync_enabled") === "on" ? "true" : "false");
+    return redirect("/settings");
+  }
+  if (request.method === "POST" && path === "/sync") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const result = await runSimpleFinSync(env, "manual");
+    return redirect(`/settings${result.ok ? "" : `?error=${result.error ?? "network"}`}`);
+  }
+  if (request.method === "POST" && path === "/tokens") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const form = await fields(request);
+    const name = (form.get("name") ?? "").trim();
+    if (!name) return redirect("/settings?error=bad_name");
+    const role = form.get("role") === "write" ? "write" : "read";
+    const token = await issueToken(env.DB, name, role);
+    return html(await renderSettings(env, await loadSettings(env.DB), null, vapid, token), 200);
+  }
+  const tokenDelete = path.match(/^\/tokens\/([^/]+)\/delete$/);
+  if (request.method === "POST" && tokenDelete) {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    await exec(env.DB, "DELETE FROM api_tokens WHERE id = ?", decodeURIComponent(tokenDelete[1]));
+    return redirect("/settings");
+  }
+  const pushDelete = path.match(/^\/push\/([^/]+)\/delete$/);
+  if (request.method === "POST" && pushDelete) {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    await deleteSubscription(env.DB, actor.id, decodeURIComponent(pushDelete[1]));
+    return redirect("/settings");
+  }
+  if (request.method === "POST" && path === "/alerts/test") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    await sendTestAlert(env);
+    return redirect("/settings");
+  }
+  const resolve = path.match(/^\/alerts\/([^/]+)\/resolve$/);
+  if (request.method === "POST" && resolve) {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    await resolveAlert(env.DB, actor.id, decodeURIComponent(resolve[1]));
+    return redirect("/bills");
+  }
+  return html(budgetPage({
+    budget: await computeBudget(env.DB, today.slice(0, 7), today),
+    waiting: false,
+    notice: "That page is not here.",
+    fromId: "",
+    toId: "",
+    timeZone: settings.timezone,
+    vapid,
+  }), 404);
+}
+
+async function api(request: Request, env: AppEnv, actor: Actor, url: URL): Promise<Response> {
+  const settings = await loadSettings(env.DB);
+  const today = todayIn(settings.timezone);
+  const path = url.pathname;
+  if (request.method === "GET" && path === "/api/health") return json({ ok: true });
+  if (request.method === "GET" && path === "/api/budget") {
+    const month = url.searchParams.get("month") || today.slice(0, 7);
+    return json(await computeBudget(env.DB, month, today));
+  }
+  if (request.method === "GET" && path === "/api/parity") {
+    const month = url.searchParams.get("month") || today.slice(0, 7);
+    const budget = await computeBudget(env.DB, month, today);
+    const info = await balances(env.DB, settings);
+    return json({
+      month,
+      ready_to_assign_cents: budget.readyToAssignCents,
+      accounts: info.accounts.map((account) => ({
+        name: account.name,
+        label: account.label,
+        kind: account.kind,
+        balance_cents: info.balance.get(account.id) ?? 0,
+      })),
+      categories: budget.groups.flatMap((group) => group.categories.map((cat) => ({
+        group: group.name,
+        name: cat.name,
+        assigned_cents: cat.assignedCents,
+        available_cents: cat.availableCents,
+      }))),
+    });
+  }
+  if (request.method === "POST" && path === "/api/budget/assign") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const body = await readJson<{ category_id?: string; month?: string; assigned_cents?: number }>(request);
+    const result = await setAssignment(env.DB, actor.id, body.category_id ?? "", body.month ?? "", Number(body.assigned_cents), today);
+    return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
+  }
+  if (request.method === "POST" && path === "/api/budget/move") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const body = await readJson<{ from_category_id?: string; to_category_id?: string; month?: string; amount_cents?: number }>(request);
+    const result = await moveMoney(env.DB, actor.id, body.from_category_id ?? "", body.to_category_id ?? "", body.month ?? "", Number(body.amount_cents), today);
+    return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
+  }
+  if (request.method === "GET" && path === "/api/accounts") {
+    const info = await balances(env.DB, settings);
+    return json(info.accounts.map((account) => ({ ...account, working_cents: info.balance.get(account.id) ?? 0, pending_count: info.pending.get(account.id) ?? 0 })));
+  }
+  if (request.method === "POST" && path === "/api/accounts") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const body = await readJson<{ name?: string; label?: string; owner_name?: string; kind?: string }>(request);
+    const result = await createAccount(env.DB, actor.id, {
+      name: body.name ?? "",
+      label: body.label || body.name || "",
+      ownerName: body.owner_name ?? "",
+      kind: body.kind === "tracking" ? "tracking" : "on_budget",
+    });
+    return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
+  }
+  const accountTx = path.match(/^\/api\/accounts\/([^/]+)\/transactions$/);
+  if (request.method === "GET" && accountTx) {
+    const rows = await all(env.DB, "SELECT * FROM transactions WHERE account_id = ? AND status != 'merged' ORDER BY posted_on DESC LIMIT 300", decodeURIComponent(accountTx[1]));
+    return json(rows);
+  }
+  const accountBalance = path.match(/^\/api\/accounts\/([^/]+)\/balance$/);
+  if (request.method === "POST" && accountBalance) {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const body = await readJson<{ balance_cents?: number }>(request);
+    const result = await adjustBalance(env.DB, actor.id, decodeURIComponent(accountBalance[1]), Number(body.balance_cents), today);
+    return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
+  }
+  const accountLink = path.match(/^\/api\/accounts\/([^/]+)\/link$/);
+  if (request.method === "POST" && accountLink) {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const body = await readJson<{ target_id?: string }>(request);
+    const result = await linkAccounts(env.DB, actor.id, decodeURIComponent(accountLink[1]), body.target_id ?? "");
+    return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
+  }
+  const accountPatch = path.match(/^\/api\/accounts\/([^/]+)$/);
+  if (request.method === "PATCH" && accountPatch) {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const current = await first<AccountRow>(env.DB, "SELECT * FROM accounts WHERE id = ?", decodeURIComponent(accountPatch[1]));
+    if (!current) return json({ error: "not_found" }, 404);
+    const body = await readJson<{ name?: string; label?: string; owner_name?: string; kind?: string; simplefin_id?: string; hidden?: boolean }>(request);
+    const result = await updateAccount(env.DB, actor.id, current.id, {
+      name: body.name ?? current.name,
+      label: body.label ?? current.label,
+      ownerName: body.owner_name ?? current.owner_name,
+      kind: body.kind === "tracking" || body.kind === "on_budget" ? body.kind : current.kind,
+      simplefinId: body.simplefin_id ?? current.simplefin_id ?? "",
+      hidden: body.hidden ?? current.hidden === 1,
+    });
+    return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
+  }
+  if (request.method === "POST" && path === "/api/transactions") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const body = await readJson<{ account_id?: string; date?: string; amount_cents?: number; payee?: string; memo?: string; category_id?: string | null }>(request);
+    const result = await createTransaction(env.DB, actor.id, {
+      accountId: body.account_id ?? "",
+      date: body.date ?? "",
+      amountCents: Number(body.amount_cents),
+      payee: body.payee ?? "",
+      memo: body.memo ?? "",
+      categoryId: body.category_id ?? null,
+    });
+    return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
+  }
+  const txCategory = path.match(/^\/api\/transactions\/([^/]+)$/);
+  if (request.method === "POST" && txCategory) {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const body = await readJson<{ category_id?: string | null }>(request);
+    const result = await categorize(env.DB, actor.id, decodeURIComponent(txCategory[1]), body.category_id ?? null);
+    return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
+  }
+  if (request.method === "DELETE" && txCategory) {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const result = await deleteManual(env.DB, actor.id, decodeURIComponent(txCategory[1]));
+    return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
+  }
+  if (request.method === "POST" && path === "/api/transfers") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const body = await readJson<{ from_account_id?: string; to_account_id?: string; amount_cents?: number; date?: string; payee?: string; category_id?: string | null; outflow_id?: string; inflow_id?: string }>(request);
+    const result = body.outflow_id
+      ? await linkTransfer(env.DB, actor.id, body.outflow_id, body.inflow_id ?? "")
+      : await createTransfer(env.DB, actor.id, {
+          fromId: body.from_account_id ?? "",
+          toId: body.to_account_id ?? "",
+          amountCents: Number(body.amount_cents),
+          date: body.date ?? today,
+          payee: body.payee ?? "Transfer",
+          categoryId: body.category_id ?? null,
+        });
+    return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
+  }
+  if (request.method === "GET" && path === "/api/bills") return json(await all(env.DB, "SELECT * FROM bills ORDER BY name"));
+  if (request.method === "POST" && path === "/api/bills") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const body = await readJson<Partial<BillInput> & { amount_cents?: number }>(request);
+    const result = await createBill(env.DB, actor.id, {
+      name: body.name ?? "",
+      amountCents: Number(body.amount_cents ?? 0),
+      amountRule: body.amountRule === "highest_of_last_3" ? "highest_of_last_3" : "fixed",
+      scheduleKind: body.scheduleKind ?? "monthly",
+      scheduleDay: body.scheduleDay ?? null,
+      scheduleMonth: body.scheduleMonth ?? null,
+      scheduleDate: body.scheduleDate ?? null,
+      direction: body.direction === "income" ? "income" : "outflow",
+      accountId: body.accountId ?? null,
+      autopay: body.autopay !== false,
+      payeePattern: body.payeePattern ?? "",
+      categoryId: body.categoryId ?? null,
+      dateCertainty: body.dateCertainty === "about" ? "about" : "confirmed",
+      flexDays: body.flexDays ?? settings.flexDays,
+      active: body.active !== false,
+    });
+    if (result.ok) await rebuildForecast(env.DB);
+    return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
+  }
+  if (request.method === "GET" && path === "/api/forecast") {
+    await rebuildForecast(env.DB);
+    return json(await projections(env.DB, today, settings.forecastDays));
+  }
+  if (request.method === "GET" && path === "/api/review") return json(await reviewItems(env.DB, today));
+  if (request.method === "POST" && path === "/api/review/match") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const body = await readJson<{ manual_id?: string; simplefin_id?: string }>(request);
+    const result = await matchStaged(env.DB, actor.id, body.manual_id ?? "", body.simplefin_id ?? "");
+    return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
+  }
+  if (request.method === "POST" && path === "/api/review/keep-both") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const body = await readJson<{ manual_id?: string; simplefin_id?: string }>(request);
+    const result = await keepBoth(env.DB, actor.id, body.manual_id ?? "", body.simplefin_id ?? "");
+    return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
+  }
+  if (request.method === "POST" && path === "/api/review/dismiss") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const body = await readJson<{ kind?: string; target_id?: string }>(request);
+    await dismissReview(env.DB, actor.id, body.kind ?? "", body.target_id ?? "");
+    return json({ ok: true });
+  }
+  if (request.method === "GET" && path === "/api/alerts") {
+    return json(await all(env.DB, "SELECT id, kind, amount_cents, account_id, body, push_body, created_at, resolved_at, email_status, push_status FROM alerts ORDER BY created_at DESC LIMIT 50"));
+  }
+  const alertResolve = path.match(/^\/api\/alerts\/([^/]+)\/resolve$/);
+  if (request.method === "POST" && alertResolve) {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const result = await resolveAlert(env.DB, actor.id, decodeURIComponent(alertResolve[1]));
+    return result.ok ? json({ ok: true }) : json({ error: result.error }, 404);
+  }
+  if (request.method === "GET" && path === "/api/settings") return json(settings);
+  if (request.method === "PATCH" && path === "/api/settings") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const body = await readJson<Record<string, string>>(request);
+    try {
+      for (const [key, value] of Object.entries(body)) await putSetting(env.DB, key, String(value));
+    } catch {
+      return json({ error: "bad_settings" }, 400);
+    }
+    return json(await loadSettings(env.DB));
+  }
+  if (request.method === "POST" && path === "/api/sync") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const result = await runSimpleFinSync(env, "manual");
+    return json(result, result.ok ? 200 : 429);
+  }
+  if (request.method === "GET" && path === "/api/sync/runs") {
+    return json(await all(env.DB, "SELECT id, started_at, finished_at, ok, error_code, rows_seen, rows_new, simplefin_request FROM sync_runs ORDER BY started_at DESC LIMIT 40"));
+  }
+  if (request.method === "GET" && path === "/api/push/public-key") return json({ publicKey: env.VAPID_PUBLIC_KEY ?? null });
+  if (request.method === "POST" && path === "/api/push/subscribe") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const body = await readJson<{ endpoint?: string; keys?: { p256dh?: string; auth?: string }; deviceLabel?: string }>(request);
+    const result = await saveSubscription(env.DB, actor.id, {
+      endpoint: body.endpoint ?? "",
+      p256dh: body.keys?.p256dh ?? "",
+      auth: body.keys?.auth ?? "",
+      deviceLabel: body.deviceLabel ?? "",
+    });
+    return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
+  }
+  if (request.method === "POST" && path === "/api/push/unsubscribe") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const body = await readJson<{ id?: string }>(request);
+    const result = await deleteSubscription(env.DB, actor.id, body.id ?? "");
+    return result.ok ? json({ ok: true }) : json({ error: result.error }, 404);
+  }
+  if (request.method === "GET" && path === "/api/tokens") {
+    return json(await all(env.DB, "SELECT id, name, role, created_at, last_used_at FROM api_tokens ORDER BY created_at DESC"));
+  }
+  if (request.method === "POST" && path === "/api/tokens") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const body = await readJson<{ name?: string; role?: string }>(request);
+    const token = await issueToken(env.DB, body.name ?? "", body.role === "write" ? "write" : "read");
+    return json({ token });
+  }
+  const tokenDelete = path.match(/^\/api\/tokens\/([^/]+)$/);
+  if (request.method === "DELETE" && tokenDelete) {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    await exec(env.DB, "DELETE FROM api_tokens WHERE id = ?", decodeURIComponent(tokenDelete[1]));
+    return json({ ok: true });
+  }
+  if (request.method === "GET" && path === "/api/export") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const dump: Record<string, unknown> = {};
+    for (const table of ["accounts", "category_groups", "categories", "opening_balances", "app_meta", "transactions", "transfers", "monthly_assignments", "bills", "bill_occurrences", "staged_bank", "match_decisions", "review_dismissals", "alerts", "sync_runs", "audit_log", "push_subscriptions", "settings"]) {
+      dump[table] = await all(env.DB, `SELECT * FROM ${table}`);
+    }
+    dump.api_tokens = await all(env.DB, "SELECT id, name, role, created_at, last_used_at FROM api_tokens");
+    return new Response(JSON.stringify(dump), {
+      headers: {
+        "content-type": "application/json; charset=utf-8",
+        "content-disposition": "attachment; filename=penny-backup.json",
+        "cache-control": "no-store",
+      },
+    });
+  }
+  if (request.method === "POST" && path === "/api/import/ynab") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const body = await readJson<Parameters<typeof importYnab>[2]>(request);
+    const result = await importYnab(env.DB, actor.id, body);
+    return result.ok ? json({ ok: true }) : json({ error: result.error }, result.error === "already_imported" ? 409 : 400);
+  }
+  if (request.method === "POST" && path === "/api/import/ynab/assignments") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const body = await readJson<Parameters<typeof importAssignments>[2]>(request);
+    const result = await importAssignments(env.DB, actor.id, body, today);
+    return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
+  }
+  if (request.method === "GET" && path === "/api/audit") {
+    return json(await all(env.DB, "SELECT id, at, actor, action, entity, entity_id FROM audit_log ORDER BY at DESC LIMIT 50"));
+  }
+  if (request.method === "POST" && path === "/api/alerts/test") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    await sendTestAlert(env);
+    return json({ ok: true });
+  }
+  return json({ error: "not_found" }, 404);
+}
+
+async function renderAccount(env: AppEnv, id: string, note: string | null, timeZone: string, vapid: string | null): Promise<string> {
+  const settings = await loadSettings(env.DB);
+  const info = await balances(env.DB, settings);
+  const account = info.accounts.find((row) => row.id === id);
+  if (!account) return budgetPage({ budget: await computeBudget(env.DB, todayIn(settings.timezone).slice(0, 7), todayIn(settings.timezone)), waiting: false, notice: "That account is not here.", fromId: "", toId: "", timeZone, vapid });
+  const transactions = await all<{ id: string; posted_on: string; payee: string; memo: string; amount_cents: number; status: string; category_id: string | null; source: string }>(
+    env.DB,
+    "SELECT id, posted_on, payee, memo, amount_cents, status, category_id, source FROM transactions WHERE account_id = ? AND status != 'merged' ORDER BY posted_on DESC, created_at DESC LIMIT 200",
+    id,
+  );
+  const categories = await all<{ id: string; name: string }>(env.DB, "SELECT id, name FROM categories WHERE hidden = 0 ORDER BY name");
+  return accountPage({
+    account: {
+      id: account.id,
+      name: account.name,
+      label: account.label,
+      ownerName: account.owner_name,
+      kind: account.kind,
+      source: account.source,
+      simplefinId: account.simplefin_id ?? "",
+      hidden: account.hidden === 1,
+      balance: info.balance.get(account.id) ?? 0,
+    },
+    transactions: transactions.map((tx) => ({
+      id: tx.id,
+      date: tx.posted_on,
+      payee: tx.payee,
+      memo: tx.memo,
+      amountCents: tx.amount_cents,
+      status: tx.status,
+      categoryId: tx.category_id,
+      source: tx.source,
+    })),
+    categories,
+    others: info.accounts.filter((row) => row.id !== id).map((row) => ({ id: row.id, label: row.label })),
+    notice: note,
+    timeZone,
+    vapid,
+  });
+}
+
+async function renderSettings(env: AppEnv, settings: Awaited<ReturnType<typeof loadSettings>>, note: string | null, vapid: string | null, freshToken: string | null): Promise<string> {
+  const runs = await all<{ started_at: string; ok: number; error_code: string | null; rows_seen: number; rows_new: number; simplefin_request: number }>(
+    env.DB,
+    "SELECT started_at, ok, error_code, rows_seen, rows_new, simplefin_request FROM sync_runs ORDER BY started_at DESC LIMIT 20",
+  );
+  const tokens = await all<{ id: string; name: string; role: string; created_at: string; last_used_at: string | null }>(
+    env.DB,
+    "SELECT id, name, role, created_at, last_used_at FROM api_tokens ORDER BY created_at DESC",
+  );
+  const devices = await all<{ id: string; device_label: string; created_at: string }>(
+    env.DB,
+    "SELECT id, device_label, created_at FROM push_subscriptions ORDER BY created_at DESC",
+  );
+  const used = await requestsSince(env.DB, new Date(Date.now() - 86_400_000).toISOString());
+  return settingsPage({
+    cushion: moneyInputValue(settings.cushionCents),
+    matchWindow: settings.matchWindowDays,
+    syncEnabled: settings.syncEnabled,
+    timezone: settings.timezone,
+    alertHour: settings.alertHour,
+    reminderHour: settings.reminderHour,
+    quietHour: settings.quietHour,
+    flexDays: settings.flexDays,
+    used,
+    runs: runs.map((run) => ({
+      started: run.started_at,
+      ok: run.ok === 1,
+      code: run.error_code ?? "",
+      seen: run.rows_seen,
+      created: run.rows_new,
+      counted: run.simplefin_request === 1,
+    })),
+    tokens: tokens.map((token) => ({
+      id: token.id,
+      name: token.name,
+      role: token.role,
+      created: token.created_at,
+      lastUsed: token.last_used_at ?? "",
+    })),
+    devices: devices.map((device) => ({ id: device.id, label: device.device_label, created: device.created_at })),
+    freshToken,
+    vapidReady: Boolean(env.VAPID_PUBLIC_KEY),
+    notice: note,
+    vapid,
+  });
+}
+
+async function billRows(db: D1Database): Promise<{ id: string; name: string; amountCents: number; direction: string; accountLabel: string; certainty: string; schedule: string; pattern: string; active: boolean }[]> {
+  const rows = await all<{
+    id: string; name: string; amount_cents: number; direction: string; account_id: string | null; date_certainty: string;
+    schedule_kind: string; schedule_day: number | null; payee_pattern: string; active: number; label: string | null;
+  }>(
+    db,
+    `SELECT b.id, b.name, b.amount_cents, b.direction, b.account_id, b.date_certainty, b.schedule_kind, b.schedule_day, b.payee_pattern, b.active, a.label
+     FROM bills b LEFT JOIN accounts a ON a.id = b.account_id ORDER BY b.name`,
+  );
+  return rows.map((row) => ({
+    id: row.id,
+    name: row.name,
+    amountCents: row.amount_cents,
+    direction: row.direction,
+    accountLabel: row.label ?? "Unassigned",
+    certainty: row.date_certainty,
+    schedule: `${row.schedule_kind}${row.schedule_day != null ? ` ${row.schedule_day}` : ""}`,
+    pattern: row.payee_pattern,
+    active: row.active === 1,
+  }));
+}
+
+function billFromForm(form: URLSearchParams, amountCents: number): BillInput {
+  const day = form.get("schedule_day");
+  const month = form.get("schedule_month");
+  const kind = form.get("schedule_kind");
+  return {
+    name: form.get("name") ?? "",
+    amountCents,
+    amountRule: form.get("amount_rule") === "highest_of_last_3" ? "highest_of_last_3" : "fixed",
+    scheduleKind: kind === "weekly" || kind === "yearly" || kind === "once" ? kind : "monthly",
+    scheduleDay: day ? Number(day) : null,
+    scheduleMonth: month ? Number(month) : null,
+    scheduleDate: form.get("schedule_date") || null,
+    direction: form.get("direction") === "income" ? "income" : "outflow",
+    accountId: form.get("account_id") || null,
+    autopay: true,
+    payeePattern: form.get("payee_pattern") ?? "",
+    categoryId: form.get("category_id") || null,
+    dateCertainty: form.get("date_certainty") === "about" ? "about" : "confirmed",
+    flexDays: Number(form.get("flex_days") || 2),
+    active: true,
+  };
+}
+
+function mustWrite(actor: Actor): Response | null {
+  if (actor.role !== "write") return json({ error: "read_only" }, 403);
+  return null;
+}
+
+function clamp(value: string | null, min: number, max: number, fallback: number): number {
+  const number = Number(value);
+  if (!Number.isFinite(number)) return fallback;
+  return Math.min(max, Math.max(min, Math.trunc(number)));
+}
+
+async function fields(request: Request): Promise<URLSearchParams> {
+  return new URLSearchParams(await request.text());
+}
+
+async function readJson<T>(request: Request): Promise<T> {
+  const text = await request.text();
+  if (!text) return {} as T;
+  if (text.length > 2_000_000) throw new Error("body_too_large");
+  return JSON.parse(text) as T;
+}
+
+function json(data: unknown, status = 200): Response {
+  return new Response(JSON.stringify(data), {
+    status,
+    headers: { "content-type": "application/json; charset=utf-8", "cache-control": "no-store", "x-robots-tag": "noindex" },
+  });
+}
+
+function html(body: string, status = 200): Response {
+  return new Response(body, {
+    status,
+    headers: {
+      "content-type": "text/html; charset=utf-8",
+      "cache-control": "no-store",
+      "x-robots-tag": "noindex",
+      "referrer-policy": "same-origin",
+      "x-content-type-options": "nosniff",
+      "x-frame-options": "DENY",
+      "content-security-policy": "default-src 'self'; style-src 'self'; script-src 'self'; img-src 'self'; manifest-src 'self'; connect-src 'self'",
+    },
+  });
+}
+
+function redirect(location: string): Response {
+  return new Response(null, { status: 303, headers: { location } });
+}

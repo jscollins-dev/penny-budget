@@ -1,0 +1,26 @@
+export type Bind = string | number | null;
+
+export async function all<T>(db: D1Database, sql: string, ...binds: Bind[]): Promise<T[]> {
+  const statement = binds.length === 0 ? db.prepare(sql) : db.prepare(sql).bind(...binds);
+  const result = await statement.all<T>();
+  return result.results;
+}
+
+export async function first<T>(db: D1Database, sql: string, ...binds: Bind[]): Promise<T | null> {
+  const rows = await all<T>(db, sql, ...binds);
+  return rows[0] ?? null;
+}
+
+export async function exec(db: D1Database, sql: string, ...binds: Bind[]): Promise<number> {
+  const statement = binds.length === 0 ? db.prepare(sql) : db.prepare(sql).bind(...binds);
+  const result = await statement.run();
+  return result.meta.changes ?? 0;
+}
+
+export function nid(): string {
+  return crypto.randomUUID();
+}
+
+export function nowIso(): string {
+  return new Date().toISOString();
+}
