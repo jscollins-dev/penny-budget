@@ -28,7 +28,7 @@ export interface SyncPlan {
   inserts: Omit<LedgerTx, "id">[];
   patches: {
     id: string;
-    set: Partial<Pick<LedgerTx, "status" | "date" | "payee" | "simplefinId" | "amountCents">>;
+    set: Partial<Pick<LedgerTx, "status" | "date" | "payee" | "simplefinId" | "amountCents" | "categoryId">>;
   }[];
   /** Posted rows with more than one manual candidate. Not inserted until Review decides. */
   staged: BankRow[];
@@ -36,6 +36,17 @@ export interface SyncPlan {
   droppedIds: string[];
 }
 
+/**
+ * Plans one account's sync.
+ *
+ * A manual entry is the surviving row whenever the bank shows the same charge:
+ * - A bank row, pending or posted, that matches exactly one unmatched manual entry attaches
+ *   its id to that entry instead of being inserted. A pending match stays pending.
+ * - When a pending bank id that is attached to a manual entry posts under a new id, the
+ *   manual entry takes the new id and is posted, so its id and category carry forward.
+ * - If an attached pending id disappears without posting, the manual entry is detached and
+ *   waits for a match again.
+ */
 export function planSync(input: {
   existing: LedgerTx[];
   incoming: BankRow[];
@@ -44,9 +55,12 @@ export function planSync(input: {
   pendingLinkDays: number;
   windowStart: string;
   keepBoth: Set<string>;
+  /** Transaction ids that are one side of a transfer. A linked bank row is never merged away. */
+  linkedIds?: Set<string>;
 }): SyncPlan {
   const incoming = input.incoming.filter((row) => !input.cutoverOn || row.date >= input.cutoverOn);
   const incomingIds = new Set(incoming.map((row) => row.simplefinId));
+  const linked = input.linkedIds ?? new Set<string>();
   const byKey = new Map<string, LedgerTx>();
   for (const tx of input.existing) {
     if (tx.simplefinId) byKey.set(`${tx.accountId}:${tx.simplefinId}`, tx);
@@ -58,6 +72,19 @@ export function planSync(input: {
   const review: SyncPlan["review"] = [];
   const consumedManual = new Set<string>();
   const consumedPending = new Set<string>();
+
+  const manualCandidates = (row: BankRow) =>
+    input.existing.filter(
+      (tx) =>
+        tx.source === "manual" &&
+        tx.status === "pending" &&
+        tx.simplefinId === null &&
+        tx.accountId === row.accountId &&
+        tx.amountCents === row.amountCents &&
+        Math.abs(daysBetween(tx.date, row.date)) <= input.matchWindowDays &&
+        !consumedManual.has(tx.id) &&
+        !input.keepBoth.has(`${tx.id}|${row.simplefinId}`),
+    );
 
   for (const row of incoming) {
     const known = byKey.get(`${row.accountId}:${row.simplefinId}`);
@@ -78,10 +105,17 @@ export function planSync(input: {
       continue;
     }
 
-    if (!row.pending) {
+    if (row.pending) {
+      const manuals = manualCandidates(row);
+      if (manuals.length === 1) {
+        consumedManual.add(manuals[0].id);
+        patches.push({ id: manuals[0].id, set: { simplefinId: row.simplefinId } });
+        continue;
+      }
+    } else {
       const twins = input.existing.filter(
         (tx) =>
-          tx.source === "bank" &&
+          (tx.source === "bank" || tx.source === "manual") &&
           tx.status === "pending" &&
           tx.accountId === row.accountId &&
           tx.amountCents === row.amountCents &&
@@ -91,9 +125,33 @@ export function planSync(input: {
           !consumedPending.has(tx.id),
       );
       if (twins.length === 1) {
-        consumedPending.add(twins[0].id);
+        const twin = twins[0];
+        consumedPending.add(twin.id);
+        if (twin.source === "manual") {
+          // The manual entry already carries the pending id. It survives with its id and category.
+          patches.push({ id: twin.id, set: { status: "posted", date: row.date, simplefinId: row.simplefinId } });
+          continue;
+        }
+        const manuals = linked.has(twin.id) ? [] : manualCandidates(row);
+        if (manuals.length === 1) {
+          // A bank-pending row from before manual entries matched pending rows. The manual entry
+          // survives; the bank row is merged into it and its category is kept if the manual has none.
+          const manual = manuals[0];
+          consumedManual.add(manual.id);
+          patches.push({ id: twin.id, set: { status: "merged" } });
+          patches.push({
+            id: manual.id,
+            set: {
+              status: "posted",
+              date: row.date,
+              simplefinId: row.simplefinId,
+              ...(manual.categoryId === null && twin.categoryId !== null ? { categoryId: twin.categoryId } : {}),
+            },
+          });
+          continue;
+        }
         patches.push({
-          id: twins[0].id,
+          id: twin.id,
           set: {
             status: "posted",
             date: row.date,
@@ -105,16 +163,7 @@ export function planSync(input: {
         continue;
       }
 
-      const manuals = input.existing.filter(
-        (tx) =>
-          tx.source === "manual" &&
-          tx.status === "pending" &&
-          tx.accountId === row.accountId &&
-          tx.amountCents === row.amountCents &&
-          Math.abs(daysBetween(tx.date, row.date)) <= input.matchWindowDays &&
-          !consumedManual.has(tx.id) &&
-          !input.keepBoth.has(`${tx.id}|${row.simplefinId}`),
-      );
+      const manuals = manualCandidates(row);
       if (manuals.length === 1) {
         consumedManual.add(manuals[0].id);
         patches.push({
@@ -144,10 +193,16 @@ export function planSync(input: {
 
   const droppedIds: string[] = [];
   for (const tx of input.existing) {
-    if (tx.source !== "bank" || tx.status !== "pending" || !tx.simplefinId) continue;
+    if (tx.status !== "pending" || !tx.simplefinId) continue;
+    if (tx.source !== "bank" && tx.source !== "manual") continue;
     if (tx.date < input.windowStart) continue;
     if (incomingIds.has(tx.simplefinId)) continue;
     if (consumedPending.has(tx.id)) continue;
+    if (tx.source === "manual") {
+      // The bank stopped showing the pending charge. Keep the person's entry and let it match again.
+      patches.push({ id: tx.id, set: { simplefinId: null } });
+      continue;
+    }
     droppedIds.push(tx.id);
   }
 
@@ -165,6 +220,7 @@ export function staleManualIds(
       (tx) =>
         tx.source === "manual" &&
         tx.status === "pending" &&
+        tx.simplefinId === null &&
         daysBetween(tx.date, today) > staleDays &&
         !dismissed.has(tx.id),
     )

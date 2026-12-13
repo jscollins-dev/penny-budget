@@ -51,7 +51,8 @@ export async function balances(db: D1Database, settings: Settings): Promise<Bala
   );
   const manuals = await all<{ id: string; account_id: string; posted_on: string; amount_cents: number }>(
     db,
-    "SELECT id, account_id, posted_on, amount_cents FROM transactions WHERE source = 'manual' AND status = 'pending'",
+    // A pending manual entry that carries a bank id is already in the bank's balance.
+    "SELECT id, account_id, posted_on, amount_cents FROM transactions WHERE source = 'manual' AND status = 'pending' AND simplefin_id IS NULL",
   );
   const bankLike = await all<{ account_id: string; posted_on: string; amount_cents: number }>(
     db,
@@ -302,6 +303,7 @@ export async function reviewItems(db: D1Database, today: string): Promise<Review
       (tx) =>
         tx.source === "manual" &&
         tx.status === "pending" &&
+        tx.simplefin_id === null &&
         tx.account_id === row.account_id &&
         tx.amount_cents === row.amount_cents &&
         Math.abs(daysBetween(tx.posted_on, row.posted_on)) <= settings.matchWindowDays &&

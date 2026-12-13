@@ -245,6 +245,8 @@ async function applyFeed(env: AppEnv, accounts: SfAccount[], settings: Settings,
     "SELECT manual_id, simplefin_id FROM match_decisions",
   );
   const keepBoth = new Set(keepRows.map((row) => `${row.manual_id}|${row.simplefin_id}`));
+  const transferRows = await all<{ outflow_id: string; inflow_id: string }>(db, "SELECT outflow_id, inflow_id FROM transfers");
+  const linkedIds = new Set(transferRows.flatMap((row) => [row.outflow_id, row.inflow_id]));
   const statements: D1PreparedStatement[] = [];
   const inserted: { id: string; index: number; payee: string; status: string }[] = [];
   const claimed = new Set<string>();
@@ -284,6 +286,7 @@ async function applyFeed(env: AppEnv, accounts: SfAccount[], settings: Settings,
       pendingLinkDays: settings.pendingLinkDays,
       windowStart,
       keepBoth,
+      linkedIds,
     });
     for (const row of plan.inserts) {
       const id = nid();
@@ -371,6 +374,7 @@ const PATCH_COLUMNS: Record<string, string> = {
   payee: "payee",
   simplefinId: "simplefin_id",
   amountCents: "amount_cents",
+  categoryId: "category_id",
 };
 
 /** Finds or plans the Penny account for one feed account. Writes are added to `statements`, not run. */

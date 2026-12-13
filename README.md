@@ -16,7 +16,7 @@ The screenshots below use the fake budget in `tools/seed-demo.sql`.
 
 - Budget the current month and the next one. Older months stay as they were.
 - Track on-budget and tracking accounts. SimpleFIN accounts and accounts you keep by hand.
-- Enter a pending transaction, categorize it, and let a later bank line match it.
+- Enter a pending transaction, categorize it, and let a later bank line match it. A match can come from the bank's pending line or its posted line. Your entry is the line that stays, with its category, even when the bank posts the charge under a new id.
 - See a per-account forecast for the next 14 days, or 45.
 - Get a heads-up when an account would drop below its cushion.
 - Install Penny on an iPhone home screen and turn on Web Push. Email covers the same alerts.
