@@ -1,4 +1,4 @@
-import { addDays, monthlyDates, weeklyDates, yearlyDates } from "./dates";
+import { addDays, daysBetween, monthlyDates, weeklyDates, yearlyDates } from "./dates";
 
 export type Direction = "outflow" | "income";
 export type ScheduleKind = "monthly" | "weekly" | "yearly" | "once";
@@ -157,4 +157,75 @@ const RETURN_RE = /\b(nsf|non-sufficient|nonsufficient|insufficient funds|return
 
 export function isReturnOrFee(payee: string): boolean {
   return RETURN_RE.test(payee);
+}
+
+/** A bank line can pay an occurrence dated up to this many days before or after it. */
+export const PAY_MATCH_DAYS = 5;
+
+/**
+ * Whether a payment is close enough to the expected amount to mark the bill paid on its own.
+ * A fixed bill allows 10% or $1 either way, whichever is more. For "highest of the last 3" the
+ * expected amount is a ceiling, so anything from half of it up to the same 10% or $1 over fits.
+ */
+export function amountFits(rule: AmountRule, expectedCents: number, actualCents: number): boolean {
+  const expected = Math.abs(expectedCents);
+  const actual = Math.abs(actualCents);
+  const slack = Math.max(100, Math.round(expected / 10));
+  if (rule === "highest_of_last_3") return actual <= expected + slack && actual * 2 >= expected;
+  return Math.abs(actual - expected) <= slack;
+}
+
+export interface PaymentMatch {
+  occurrenceId: string;
+  billId: string;
+  txId: string;
+}
+
+/**
+ * Pairs posted bank lines with open (expected or late) bill occurrences.
+ * - A line must match the bill's payee pattern, direction and account (when the bill has one),
+ *   and fall within PAY_MATCH_DAYS of the occurrence, counted in real days.
+ * - A line already recorded as paying an occurrence (`usedTxIds`) is not used again, and each
+ *   occurrence and line is used at most once per run.
+ * - The nearest occurrence wins. A tie between two different bills is left alone.
+ * - If the amount fits (see amountFits) the pair is `paid`. Otherwise it goes to `review`.
+ */
+export function matchBillPayments(input: {
+  txs: { id: string; accountId: string; date: string; amountCents: number; payee: string }[];
+  bills: { id: string; accountId: string | null; payeePattern: string; direction: Direction; amountRule: AmountRule }[];
+  occurrences: { id: string; billId: string; date: string; amountCents: number }[];
+  usedTxIds: Set<string>;
+}): { paid: PaymentMatch[]; review: PaymentMatch[] } {
+  const paid: PaymentMatch[] = [];
+  const review: PaymentMatch[] = [];
+  const takenOccurrences = new Set<string>();
+  const txs = [...input.txs].sort((a, b) => (a.date === b.date ? a.id.localeCompare(b.id) : a.date.localeCompare(b.date)));
+  for (const tx of txs) {
+    if (input.usedTxIds.has(tx.id) || tx.amountCents === 0) continue;
+    const direction: Direction = tx.amountCents < 0 ? "outflow" : "income";
+    const candidates: { occurrence: (typeof input.occurrences)[number]; bill: (typeof input.bills)[number]; days: number }[] = [];
+    for (const bill of input.bills) {
+      if (bill.direction !== direction) continue;
+      if (bill.accountId && bill.accountId !== tx.accountId) continue;
+      if (!payeeMatches(tx.payee, bill.payeePattern)) continue;
+      for (const occurrence of input.occurrences) {
+        if (occurrence.billId !== bill.id || takenOccurrences.has(occurrence.id)) continue;
+        const days = Math.abs(daysBetween(occurrence.date, tx.date));
+        if (days > PAY_MATCH_DAYS) continue;
+        candidates.push({ occurrence, bill, days });
+      }
+    }
+    if (candidates.length === 0) continue;
+    candidates.sort((a, b) => a.days - b.days || a.occurrence.date.localeCompare(b.occurrence.date));
+    const best = candidates[0];
+    if (candidates.some((other) => other.days === best.days && other.bill.id !== best.bill.id)) continue;
+    const match = { occurrenceId: best.occurrence.id, billId: best.bill.id, txId: tx.id };
+    if (amountFits(best.bill.amountRule, best.occurrence.amountCents, tx.amountCents)) {
+      paid.push(match);
+      takenOccurrences.add(best.occurrence.id);
+    } else {
+      review.push(match);
+    }
+  }
+  return { paid, review };
 }

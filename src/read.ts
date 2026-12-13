@@ -1,7 +1,7 @@
 import { addDays, daysBetween, zonedParts } from "./domain/dates";
 import { categoryAvailable, coverSuggestions, isEditableMonth, readyToAssign, type CategoryMath } from "./domain/money";
 import { planTransfers, staleManualIds, uncoveredManualCents, workingBalanceCents, type LedgerTx } from "./domain/sync";
-import { projectBalance, shortfallCents, windowLowest, type ForecastEvent } from "./domain/forecast";
+import { matchBillPayments, projectBalance, shortfallCents, windowLowest, type AmountRule, type ForecastEvent, type PaymentMatch } from "./domain/forecast";
 import { shortfallKind } from "./domain/alerts";
 import { formatMoney } from "./domain/cents";
 import { all, first } from "./db";
@@ -231,7 +231,7 @@ export async function computeBudget(db: D1Database, month: string, today: string
 }
 
 export interface ReviewItem {
-  kind: "new_account" | "uncategorized" | "match" | "stale" | "transfer" | "dropped" | "sync";
+  kind: "new_account" | "uncategorized" | "match" | "stale" | "transfer" | "dropped" | "sync" | "bill_payment";
   title: string;
   detail: string;
   amountCents: number | null;
@@ -423,6 +423,27 @@ export async function reviewItems(db: D1Database, today: string): Promise<Review
     });
   }
 
+  const payments = await billPaymentPlan(db, today);
+  for (const match of payments.review) {
+    const key = `${match.occurrenceId}:${match.txId}`;
+    if (dismissedKey.has(`bill_payment|${key}`)) continue;
+    const tx = payments.txs.get(match.txId);
+    const bill = payments.bills.get(match.billId);
+    const occurrence = payments.occurrences.get(match.occurrenceId);
+    if (!tx || !bill || !occurrence) continue;
+    items.push({
+      kind: "bill_payment",
+      title: `Did this pay ${bill.name}?`,
+      detail: `${tx.date} · ${tx.payee || "No payee"} · ${label.get(tx.accountId) ?? "Account"}. ${bill.name} expected ${formatMoney(Math.abs(occurrence.amountCents))} around ${occurrence.date}, so Penny did not mark it paid on its own.`,
+      amountCents: tx.amountCents,
+      targetId: match.txId,
+      forms: [
+        { action: "/review/bill-paid", label: `Mark ${bill.name} paid`, fields: { occurrence_id: match.occurrenceId, transaction_id: match.txId } },
+        { action: "/review/dismiss", label: "Not this bill", fields: { kind: "bill_payment", target_id: key } },
+      ],
+    });
+  }
+
   const failed = await first<{ id: string; error_code: string | null; started_at: string }>(
     db,
     "SELECT id, error_code, started_at FROM sync_runs WHERE simplefin_request = 1 AND ok = 0 ORDER BY started_at DESC LIMIT 1",
@@ -483,6 +504,41 @@ export async function projections(db: D1Database, today: string, dayCount: numbe
     });
   }
   return views;
+}
+
+export interface BillPaymentPlan {
+  paid: PaymentMatch[];
+  review: PaymentMatch[];
+  txs: Map<string, { id: string; accountId: string; date: string; amountCents: number; payee: string }>;
+  bills: Map<string, { id: string; name: string; amountRule: AmountRule }>;
+  occurrences: Map<string, { id: string; billId: string; date: string; amountCents: number }>;
+}
+
+/** Posted lines from the last 10 days against open bill occurrences. See matchBillPayments for the rules. */
+export async function billPaymentPlan(db: D1Database, today: string): Promise<BillPaymentPlan> {
+  const txs = await all<{ id: string; accountId: string; date: string; amountCents: number; payee: string }>(
+    db,
+    `SELECT id, account_id AS accountId, posted_on AS date, amount_cents AS amountCents, payee
+     FROM transactions WHERE status = 'posted' AND posted_on >= ?`,
+    addDays(today, -10),
+  );
+  const bills = await all<{ id: string; name: string; accountId: string | null; payeePattern: string; direction: "outflow" | "income"; amountRule: AmountRule }>(
+    db,
+    `SELECT id, name, account_id AS accountId, payee_pattern AS payeePattern, direction, amount_rule AS amountRule
+     FROM bills WHERE active = 1 AND payee_pattern != ''`,
+  );
+  const occurrences = await all<{ id: string; billId: string; date: string; amountCents: number }>(
+    db,
+    "SELECT id, bill_id AS billId, occurs_on AS date, amount_cents AS amountCents FROM bill_occurrences WHERE status IN ('expected', 'late')",
+  );
+  const used = await all<{ transaction_id: string }>(db, "SELECT transaction_id FROM bill_occurrences WHERE transaction_id IS NOT NULL");
+  const plan = matchBillPayments({ txs, bills, occurrences, usedTxIds: new Set(used.map((row) => row.transaction_id)) });
+  return {
+    ...plan,
+    txs: new Map(txs.map((tx) => [tx.id, tx])),
+    bills: new Map(bills.map((bill) => [bill.id, bill])),
+    occurrences: new Map(occurrences.map((occurrence) => [occurrence.id, occurrence])),
+  };
 }
 
 /** How far back an unpaid bill still counts against today's balance. */

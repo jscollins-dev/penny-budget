@@ -38,6 +38,8 @@ On the first import, a category's available is the balance brought over from YNA
 
 Each bill belongs to the account that pays it. A date marked "about" is planned `flex_days` early (default 2), and never before today while the real date is still ahead. Income is planned on its latest day, so a late paycheck cannot hide a shortfall. Same-day bills are applied before income.
 
+A posted bank line marks a bill occurrence paid when it matches the bill's payee pattern, direction and account, falls within 5 days of the date, and the amount fits: within 10% or $1 of a fixed amount, or for "highest of the last 3" anywhere from half of that amount up to 10% or $1 over it. The nearest occurrence in real days wins, and a bank line pays one occurrence only. A line that matches everything but the amount goes to Review as **Did this pay ...?**, with **Mark ... paid** and **Not this bill**.
+
 A bill whose day has passed without a matching bank line is late. For 7 days after its date, a late bill that has a payee pattern still counts against today's balance in the forecast and in alerts, since an autopay charge that has not cleared can still land. Penny leaves out a late bill that has no payee pattern, because it cannot see that bill being paid and would count it twice. Use **Skip** on Bills to drop one you know is settled.
 
 If the lowest balance in the alert window is under the cushion, the gap is rounded up to the next whole dollar. A $10 low with a $25 cushion asks you to move $15. The afternoon alert looks from today through the next few days (default 3). The morning alert repeats when today is still short. Push text names the bill and the amount. It does not name the account. Email and the dashboard can name the account. Penny does not store full account numbers.
@@ -180,6 +182,7 @@ All routes are under `/api`. Responses are JSON. A `POST`, `PUT` or `PATCH` must
 | POST | `/api/review/match` | `{ manual_id, simplefin_id }` |
 | POST | `/api/review/keep-both` | Same body. Remembered so it will not auto-match. |
 | POST | `/api/review/new-account` | `{ account_id, kind }`, where `kind` is `on_budget` or `tracking`. Answers Review's question about a new feed account. |
+| POST | `/api/review/bill-paid` | `{ occurrence_id, transaction_id }`. Marks an open bill occurrence paid by a posted line that Review asked about. 400 `already_linked` if the line already paid another occurrence. |
 | POST | `/api/review/dismiss` | `{ kind, target_id }` |
 | GET | `/api/alerts` | Recent alerts. |
 | POST | `/api/alerts/:id/resolve` | Mark one done. |

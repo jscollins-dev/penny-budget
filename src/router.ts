@@ -24,6 +24,7 @@ import {
   keepBoth,
   linkAccounts,
   linkTransfer,
+  markBillPaid,
   matchStaged,
   moveMoney,
   resolveAlert,
@@ -374,6 +375,13 @@ async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Pro
     const result = await linkTransfer(env.DB, actor.id, form.get("outflow_id") ?? "", form.get("inflow_id") ?? "", form.get("category_id") || null);
     return redirect(result.ok ? "/review" : `/review?error=${result.error}`);
   }
+  if (request.method === "POST" && path === "/review/bill-paid") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const form = await fields(request);
+    const result = await markBillPaid(env.DB, actor.id, form.get("occurrence_id") ?? "", form.get("transaction_id") ?? "", today);
+    return redirect(result.ok ? "/review" : `/review?error=${result.error}`);
+  }
   if (request.method === "POST" && path === "/review/dismiss") {
     const denied = mustWrite(actor);
     if (denied) return denied;
@@ -676,6 +684,13 @@ async function api(request: Request, env: AppEnv, actor: Actor, url: URL): Promi
     if (denied) return denied;
     const body = await readJson<{ account_id?: string; kind?: string }>(request);
     const result = await decideNewAccount(env.DB, actor.id, body.account_id ?? "", body.kind ?? "");
+    return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
+  }
+  if (request.method === "POST" && path === "/api/review/bill-paid") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const body = await readJson<{ occurrence_id?: string; transaction_id?: string }>(request);
+    const result = await markBillPaid(env.DB, actor.id, body.occurrence_id ?? "", body.transaction_id ?? "", today);
     return result.ok ? json({ ok: true }) : json({ error: result.error }, 400);
   }
   if (request.method === "POST" && path === "/api/review/dismiss") {

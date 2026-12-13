@@ -4,7 +4,6 @@ import { coverAccount, isStale, shortfallCopy, shortfallKind, shouldSendShortfal
 import {
   expandBill,
   isReturnOrFee,
-  payeeMatches,
   projectBalance,
   shortfallCents,
   windowLowest,
@@ -14,7 +13,7 @@ import { SIMPLEFIN_DAILY_CAP, planSync, planTransfers, shouldRunScheduledSync, s
 import { all, exec, first, nid, nowIso, runBatch, stmt } from "./db";
 import type { AppEnv } from "./env";
 import { log } from "./log";
-import { balances, forecastEvents, todayIn, type AccountRow } from "./read";
+import { balances, billPaymentPlan, forecastEvents, todayIn, type AccountRow } from "./read";
 import { loadSettings, setSyncBackoffUntil, type Settings } from "./settings";
 import { sendWebPush } from "./webpush";
 
@@ -597,58 +596,33 @@ export async function rebuildForecast(db: D1Database): Promise<void> {
   await markPaidFromBank(db, today);
 }
 
+/** Marks open occurrences paid when a posted bank line clearly pays them. Unclear ones wait in Review. */
 async function markPaidFromBank(db: D1Database, today: string): Promise<void> {
-  const since = addDays(today, -10);
-  const txs = await all<{ id: string; account_id: string; posted_on: string; amount_cents: number; payee: string }>(
-    db,
-    "SELECT id, account_id, posted_on, amount_cents, payee FROM transactions WHERE status = 'posted' AND posted_on >= ?",
-    since,
-  );
-  const bills = await all<{ id: string; account_id: string | null; payee_pattern: string; direction: string }>(
-    db,
-    "SELECT id, account_id, payee_pattern, direction FROM bills WHERE active = 1 AND payee_pattern != ''",
-  );
-  const occurrences = await all<{ id: string; bill_id: string; occurs_on: string; status: string }>(
-    db,
-    "SELECT id, bill_id, occurs_on, status FROM bill_occurrences WHERE status IN ('expected', 'late')",
-  );
-  for (const tx of txs) {
-    const direction = tx.amount_cents < 0 ? "outflow" : "income";
-    let best: { occurrenceId: string; billId: string; distance: number } | null = null;
-    let tie = false;
-    for (const bill of bills) {
-      if (bill.direction !== direction) continue;
-      if (bill.account_id && bill.account_id !== tx.account_id) continue;
-      if (!payeeMatches(tx.payee, bill.payee_pattern)) continue;
-      for (const occurrence of occurrences) {
-        if (occurrence.bill_id !== bill.id) continue;
-        const distance = Math.abs(Number(occurrence.occurs_on.replaceAll("-", "")) - Number(tx.posted_on.replaceAll("-", "")));
-        const days = Math.abs((Date.parse(`${occurrence.occurs_on}T00:00:00Z`) - Date.parse(`${tx.posted_on}T00:00:00Z`)) / 86_400_000);
-        if (days > 5) continue;
-        if (!best || distance < best.distance) {
-          best = { occurrenceId: occurrence.id, billId: bill.id, distance };
-          tie = false;
-        } else if (best && distance === best.distance && best.billId !== bill.id) {
-          tie = true;
-        }
-      }
-    }
-    if (!best || tie) continue;
-    await exec(
-      db,
-      "UPDATE bill_occurrences SET status = 'paid', transaction_id = ? WHERE id = ? AND status IN ('expected', 'late')",
-      tx.id,
-      best.occurrenceId,
-    );
-    await exec(
-      db,
-      "UPDATE bills SET last_seen_amount_cents = ?, last_seen_day = ?, last_verified_on = ? WHERE id = ?",
-      Math.abs(tx.amount_cents),
-      Number(tx.posted_on.slice(8, 10)),
-      today,
-      best.billId,
+  const plan = await billPaymentPlan(db, today);
+  const statements: D1PreparedStatement[] = [];
+  for (const match of plan.paid) {
+    const tx = plan.txs.get(match.txId);
+    if (!tx) continue;
+    statements.push(
+      stmt(
+        db,
+        `UPDATE bill_occurrences SET status = 'paid', transaction_id = ? WHERE id = ? AND status IN ('expected', 'late')
+         AND NOT EXISTS (SELECT 1 FROM bill_occurrences used WHERE used.transaction_id = ?)`,
+        tx.id,
+        match.occurrenceId,
+        tx.id,
+      ),
+      stmt(
+        db,
+        "UPDATE bills SET last_seen_amount_cents = ?, last_seen_day = ?, last_verified_on = ? WHERE id = ?",
+        Math.abs(tx.amountCents),
+        Number(tx.date.slice(8, 10)),
+        today,
+        match.billId,
+      ),
     );
   }
+  await runBatch(db, statements);
 }
 
 export async function dispatchAlerts(env: AppEnv, reason: "sync" | "afternoon" | "morning"): Promise<void> {

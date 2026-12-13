@@ -615,6 +615,39 @@ export async function skipOccurrence(db: D1Database, actor: string, id: string):
   return { ok: true };
 }
 
+/** Review's "Mark <bill> paid": records that a posted line paid an open occurrence whose amount did not fit. */
+export async function markBillPaid(db: D1Database, actor: string, occurrenceId: string, transactionId: string, today: string): Promise<Op> {
+  const occurrence = await first<{ id: string; bill_id: string; direction: string; account_id: string | null }>(
+    db,
+    `SELECT o.id, o.bill_id, b.direction, b.account_id FROM bill_occurrences o JOIN bills b ON b.id = o.bill_id
+     WHERE o.id = ? AND o.status IN ('expected', 'late')`,
+    occurrenceId,
+  );
+  const tx = await first<{ id: string; account_id: string; amount_cents: number; posted_on: string }>(
+    db,
+    "SELECT id, account_id, amount_cents, posted_on FROM transactions WHERE id = ? AND status = 'posted'",
+    transactionId,
+  );
+  if (!occurrence || !tx) return { ok: false, error: "not_found" };
+  if ((tx.amount_cents < 0 ? "outflow" : "income") !== occurrence.direction) return { ok: false, error: "bad_pair" };
+  if (occurrence.account_id && occurrence.account_id !== tx.account_id) return { ok: false, error: "bad_pair" };
+  const used = await first(db, "SELECT id FROM bill_occurrences WHERE transaction_id = ?", transactionId);
+  if (used) return { ok: false, error: "already_linked" };
+  await runBatch(db, [
+    stmt(db, "UPDATE bill_occurrences SET status = 'paid', transaction_id = ? WHERE id = ?", transactionId, occurrenceId),
+    stmt(
+      db,
+      "UPDATE bills SET last_seen_amount_cents = ?, last_seen_day = ?, last_verified_on = ? WHERE id = ?",
+      Math.abs(tx.amount_cents),
+      Number(tx.posted_on.slice(8, 10)),
+      today,
+      occurrence.bill_id,
+    ),
+    auditStmt(db, actor, "mark_paid", "bill_occurrence", occurrenceId, null, { transactionId }),
+  ]);
+  return { ok: true };
+}
+
 export async function matchStaged(db: D1Database, actor: string, manualId: string, simplefinId: string): Promise<Op> {
   const manual = await first<{ account_id: string; amount_cents: number; source: string; status: string }>(
     db,
