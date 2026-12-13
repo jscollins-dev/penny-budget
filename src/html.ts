@@ -427,6 +427,7 @@ export const ERROR_TEXT: Record<string, string> = {
   killed: "Sync is turned off.",
   not_configured: "SimpleFIN is not configured.",
   backoff: "SimpleFIN asked Penny to wait before the next pull.",
+  busy: "A bank pull is already running. Try again in a few minutes.",
   bad_subscription: "That push subscription was not valid.",
   bad_date: "Enter a date.",
   bad_settings: "Check those settings and try again.",

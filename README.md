@@ -40,7 +40,7 @@ Each bill belongs to the account that pays it. A date marked "about" is planned 
 
 If the lowest balance in the alert window is under the cushion, the gap is rounded up to the next whole dollar. A $10 low with a $25 cushion asks you to move $15. The afternoon alert looks from today through the next few days (default 3). The morning alert repeats when today is still short. Push text names the bill and the amount. It does not name the account. Email and the dashboard can name the account. Penny does not store full account numbers.
 
-The hourly SimpleFIN pull is hard-capped at 23 requests in any rolling 24 hours. A quota response pauses pulls for 6 hours. Turning sync off in Settings stops pulls and alerts.
+The hourly SimpleFIN pull is hard-capped at 23 requests in any rolling 24 hours. The count and the record of each request are one database statement, so overlapping pulls cannot pass the cap. Only one pull runs at a time: a pull holds a lease for up to 5 minutes, and **Refresh now** during a pull says one is already running (`POST /api/sync` returns 409 `busy`). An alert is stored and sent once even when two runs raise it at the same moment. A quota response pauses pulls for 6 hours. Turning sync off in Settings stops pulls and alerts.
 
 ## Self-hosting
 
@@ -179,7 +179,7 @@ All routes are under `/api`. Responses are JSON. A `POST`, `PUT` or `PATCH` must
 | POST | `/api/alerts/:id/resolve` | Mark one done. |
 | GET | `/api/settings` | Current settings. |
 | PATCH | `/api/settings` | Known keys only, such as `cushion_cents`. Each value is checked: hours are whole numbers 0-23, day counts have limits, `timezone` must be a zone name such as `America/New_York`. One bad value returns 400 `bad_settings` with its `key`, and nothing is saved. |
-| POST | `/api/sync` | Pull SimpleFIN now. Counts against the cap. |
+| POST | `/api/sync` | Pull SimpleFIN now. Counts against the cap. 409 `busy` if a pull is already running, 429 for other refusals such as the cap. |
 | GET | `/api/sync/runs` | Recent pulls. |
 | GET | `/api/push/public-key` | VAPID public key. |
 | POST | `/api/push/subscribe` | `{ endpoint, keys: { p256dh, auth }, deviceLabel }` |

@@ -11,7 +11,7 @@ import {
   type BillSpec,
   type ForecastEvent,
 } from "./domain/forecast";
-import { canRequestSimpleFin, planSync, planTransfers, shouldRunScheduledSync, syncStartUnix, type BankRow, type LedgerTx } from "./domain/sync";
+import { SIMPLEFIN_DAILY_CAP, planSync, planTransfers, shouldRunScheduledSync, syncStartUnix, type BankRow, type LedgerTx } from "./domain/sync";
 import { all, exec, first, nid, nowIso, runBatch, stmt } from "./db";
 import type { AppEnv } from "./env";
 import { log } from "./log";
@@ -96,27 +96,49 @@ async function runTimedAlerts(env: AppEnv, settings: Settings, zone: ZonedParts,
   }
 }
 
+/** How long one pull may hold the sync lease. A pull that dies mid-way frees it after this. */
+const SYNC_LEASE_MS = 5 * 60 * 1000;
+
 export async function runSimpleFinSync(env: AppEnv, source: "schedule" | "manual"): Promise<{ ok: boolean; error: string | null }> {
   const settings = await loadSettings(env.DB);
   if (!settings.syncEnabled) return { ok: false, error: "killed" };
   if (!env.SIMPLEFIN_ACCESS_URL) return finish(env, false, "not_configured", 0, 0, 0);
   if (settings.syncBackoffUntil && Date.parse(settings.syncBackoffUntil) > Date.now()) return finish(env, false, "backoff", 0, 0, 0);
-  const since = new Date(Date.now() - 86_400_000).toISOString();
-  const stamps = await all<{ started_at: string }>(
+  // Only one pull at a time. The conditional UPDATE is the lock: whoever changes the row holds it.
+  const leaseUntil = new Date(Date.now() + SYNC_LEASE_MS).toISOString();
+  const leased = await exec(
     env.DB,
-    "SELECT started_at FROM sync_runs WHERE simplefin_request = 1 AND started_at > ?",
-    since,
+    "UPDATE app_meta SET sync_lock_until = ? WHERE id = 1 AND (sync_lock_until IS NULL OR sync_lock_until < ?)",
+    leaseUntil,
+    nowIso(),
   );
-  if (!canRequestSimpleFin(stamps.map((row) => row.started_at), new Date())) return finish(env, false, "cap", 0, 0, 0);
+  if (!leased) {
+    log("sync_skipped", { reason: "busy", source });
+    return finish(env, false, "busy", 0, 0, 0);
+  }
+  try {
+    return await leasedSync(env, env.SIMPLEFIN_ACCESS_URL, settings, source);
+  } finally {
+    await exec(env.DB, "UPDATE app_meta SET sync_lock_until = NULL WHERE id = 1 AND sync_lock_until = ?", leaseUntil);
+  }
+}
 
+async function leasedSync(env: AppEnv, accessUrl: string, settings: Settings, source: "schedule" | "manual"): Promise<{ ok: boolean; error: string | null }> {
+  // The cap check and the record of this request are one statement, so the cap is strict:
+  // the row is inserted only while fewer than SIMPLEFIN_DAILY_CAP requests are in the last 24 hours.
   const runId = nid();
   const started = nowIso();
-  await exec(
+  const counted = await exec(
     env.DB,
-    "INSERT INTO sync_runs (id, started_at, ok, rows_seen, rows_new, simplefin_request) VALUES (?, ?, 0, 0, 0, 1)",
+    `INSERT INTO sync_runs (id, started_at, ok, rows_seen, rows_new, simplefin_request)
+     SELECT ?, ?, 0, 0, 0, 1
+     WHERE (SELECT COUNT(*) FROM sync_runs WHERE simplefin_request = 1 AND started_at > ?) < ?`,
     runId,
     started,
+    new Date(Date.parse(started) - 86_400_000).toISOString(),
+    SIMPLEFIN_DAILY_CAP,
   );
+  if (!counted) return finish(env, false, "cap", 0, 0, 0);
   try {
     const meta = await first<{ cutover_on: string | null }>(env.DB, "SELECT cutover_on FROM app_meta WHERE id = 1");
     const lastOk = await first<{ started_at: string }>(
@@ -124,7 +146,7 @@ export async function runSimpleFinSync(env: AppEnv, source: "schedule" | "manual
       "SELECT started_at FROM sync_runs WHERE ok = 1 AND simplefin_request = 1 ORDER BY started_at DESC LIMIT 1",
     );
     const startUnix = syncStartUnix(lastOk?.started_at ?? null, meta?.cutover_on ?? null, new Date());
-    const pulled = await pullSimpleFin(env.SIMPLEFIN_ACCESS_URL, startUnix);
+    const pulled = await pullSimpleFin(accessUrl, startUnix);
     if (!pulled.ok) {
       if (pulled.code === "quota") {
         await setSyncBackoffUntil(env.DB, new Date(Date.now() + 6 * 3600 * 1000).toISOString());
@@ -741,12 +763,13 @@ export async function raise(
   env: AppEnv,
   input: { kind: string; key: string; amount: number; accountId: string | null; body: string; push: string; ttl: number },
 ): Promise<void> {
-  const existing = await first<{ id: string }>(env.DB, "SELECT id FROM alerts WHERE dedup_key = ? AND amount_cents = ?", input.key, input.amount);
-  if (existing) return;
+  // The unique index on (dedup_key, amount_cents) decides who sends. Two runs raising the same
+  // alert at once cannot both insert, and the loser neither throws nor sends a second copy.
   const id = nid();
-  await exec(
+  const inserted = await exec(
     env.DB,
-    `INSERT INTO alerts (id, kind, dedup_key, amount_cents, account_id, body, push_body, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+    `INSERT INTO alerts (id, kind, dedup_key, amount_cents, account_id, body, push_body, created_at) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+     ON CONFLICT DO NOTHING`,
     id,
     input.kind,
     input.key,
@@ -756,6 +779,7 @@ export async function raise(
     input.push,
     nowIso(),
   );
+  if (inserted !== 1) return;
   const emailStatus = await deliverEmail(env, input.body);
   const pushStatus = await deliverPush(env, input.push, input.ttl);
   await exec(env.DB, "UPDATE alerts SET email_status = ?, push_status = ? WHERE id = ?", emailStatus, pushStatus, id);

@@ -667,7 +667,7 @@ async function api(request: Request, env: AppEnv, actor: Actor, url: URL): Promi
     const denied = mustWrite(actor);
     if (denied) return denied;
     const result = await runSimpleFinSync(env, "manual");
-    return json(result, result.ok ? 200 : 429);
+    return json(result, result.ok ? 200 : result.error === "busy" ? 409 : 429);
   }
   if (request.method === "GET" && path === "/api/sync/runs") {
     return json(await all(env.DB, "SELECT id, started_at, finished_at, ok, error_code, rows_seen, rows_new, simplefin_request FROM sync_runs ORDER BY started_at DESC LIMIT 40"));
