@@ -380,6 +380,7 @@ export function settingsPage(input: {
         <label>Sync on <input type="checkbox" name="sync_enabled" ${input.syncEnabled ? "checked" : ""}></label>
         <button type="submit">Save</button>
       </div>
+      <p class="quiet">Hours are 0 to 23 in the timezone above, such as America/New_York. Penny checks once an hour, at about 17 minutes past, so a 16 alert hour sends around 4:17 PM.</p>
     </form>
     <section class="section">
       <h2>Bank pulls</h2>

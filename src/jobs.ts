@@ -1,4 +1,4 @@
-import { addDays, formatWhen, unixToZonedDate, zonedParts } from "./domain/dates";
+import { addDays, formatWhen, unixToZonedDate, zonedParts, type ZonedParts } from "./domain/dates";
 import { parseMoney } from "./domain/cents";
 import { coverAccount, isStale, shortfallCopy, shortfallKind, shouldSendShortfall } from "./domain/alerts";
 import {
@@ -35,33 +35,64 @@ interface SfAccount {
   transactions?: SfTransaction[];
 }
 
+/**
+ * One hourly cron (17 * * * *) does everything. The local hour comes from controller.scheduledTime,
+ * not from the clock, so a run that starts late still counts for the hour it was scheduled for.
+ */
 export async function runScheduled(controller: ScheduledController, env: AppEnv): Promise<void> {
   const settings = await loadSettings(env.DB);
   if (!settings.syncEnabled) {
     log("schedule_skipped", { reason: "killed" });
     return;
   }
-  const zone = zonedParts(new Date(), settings.timezone);
-  if (controller.cron.startsWith("17 ")) {
-    if (!shouldRunScheduledSync(zone.hour, settings.quietHour)) {
-      log("schedule_skipped", { reason: "quiet_hour" });
-      return;
+  const scheduled = new Date(controller.scheduledTime);
+  const zone = zonedParts(scheduled, settings.timezone);
+  let syncError: unknown = null;
+  if (shouldRunScheduledSync(zone.hour, settings.quietHour)) {
+    try {
+      await runSimpleFinSync(env, "schedule");
+      await rebuildForecast(env.DB);
+      await dispatchAlerts(env, "sync");
+      await dispatchHealth(env);
+    } catch (error) {
+      // Timed alerts below still run. The error is rethrown after them.
+      syncError = error;
     }
-    await runSimpleFinSync(env, "schedule");
-    await rebuildForecast(env.DB);
-    await dispatchAlerts(env, "sync");
-    await dispatchHealth(env);
-    return;
+  } else {
+    log("schedule_skipped", { reason: "quiet_hour" });
   }
-  if (zone.minute !== 0) return;
-  if (zone.hour === settings.alertHour) {
-    await rebuildForecast(env.DB);
-    await dispatchAlerts(env, "afternoon");
-    await dispatchHealth(env);
-  }
-  if (zone.hour === settings.reminderHour) {
-    await rebuildForecast(env.DB);
-    await dispatchAlerts(env, "morning");
+  await runTimedAlerts(env, settings, zone, scheduled);
+  if (syncError) throw syncError;
+}
+
+/** The afternoon and morning alerts, when the scheduled local hour is the configured one. Once per local hour. */
+async function runTimedAlerts(env: AppEnv, settings: Settings, zone: ZonedParts, scheduled: Date): Promise<void> {
+  const due: ("afternoon" | "morning")[] = [];
+  if (zone.hour === settings.alertHour) due.push("afternoon");
+  if (zone.hour === settings.reminderHour) due.push("morning");
+  for (const reason of due) {
+    const slot = `${zone.date}T${String(zone.hour).padStart(2, "0")}|${reason}`;
+    const claimed = await exec(
+      env.DB,
+      "INSERT INTO alert_dispatches (slot, reason, scheduled_at, created_at) VALUES (?, ?, ?, ?) ON CONFLICT(slot) DO NOTHING",
+      slot,
+      reason,
+      scheduled.toISOString(),
+      nowIso(),
+    );
+    if (!claimed) {
+      log("alerts_skipped", { reason, why: "already_sent_this_hour" });
+      continue;
+    }
+    try {
+      await rebuildForecast(env.DB);
+      await dispatchAlerts(env, reason);
+      if (reason === "afternoon") await dispatchHealth(env);
+    } catch (error) {
+      // Release the hour so a retry of this run can send it.
+      await exec(env.DB, "DELETE FROM alert_dispatches WHERE slot = ?", slot);
+      throw error;
+    }
   }
 }
 

@@ -108,11 +108,13 @@ Set each secret with `npx wrangler secret put <NAME>`. Names only; values stay i
 npx wrangler deploy
 ```
 
-The Worker has five cron triggers, which is the Workers Free plan limit.
+The Worker has one cron trigger, `17 * * * *`. Every hour at :17 the handler works out the local hour of that scheduled run in the Settings timezone (default America/Chicago). It uses the time the run was scheduled for, so a run that starts late still counts for its hour.
 
-- `17 * * * *` pulls SimpleFIN. The handler skips 2:17 AM America/Chicago, so a normal day makes 23 attempts. The rolling cap refuses a 24th.
-- `0 13 * * *` and `0 14 * * *` cover 8:00 AM Central across daylight saving. The handler runs only when the Central hour is 8.
-- `0 21 * * *` and `0 22 * * *` cover 4:00 PM Central the same way.
+- It pulls SimpleFIN, except in the quiet hour (default 2 AM), so a normal day makes 23 attempts. The rolling cap refuses a 24th.
+- When the local hour is the alert hour (default 16), it sends the afternoon alert. When it is the reminder hour (default 8), it sends the morning alert. Any timezone and any hour from 0 to 23 works, so alerts arrive at about 17 minutes past the hour you choose.
+- Each alert is recorded once per local hour, so a retried run, or the repeated hour when daylight saving ends, does not send it twice. If you pick an hour that daylight saving skips (such as 2 AM in spring), that day has no alert at that hour.
+
+If you deployed an earlier version, the next `wrangler deploy` replaces its five crons with this one.
 
 ### 6. SimpleFIN
 
