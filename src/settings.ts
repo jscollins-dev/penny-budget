@@ -1,4 +1,5 @@
-import { all, exec } from "./db";
+import { all, exec, runBatch, stmt } from "./db";
+import { MAX_ABS_CENTS } from "./domain/cents";
 
 export interface Settings {
   cushionCents: number;
@@ -17,55 +18,109 @@ export interface Settings {
   syncBackoffUntil: string | null;
 }
 
-function num(map: Map<string, string>, key: string, fallback: number): number {
-  const value = Number(map.get(key));
-  return Number.isFinite(value) ? value : fallback;
+export const DEFAULT_TIMEZONE = "America/Chicago";
+
+/** True when Intl accepts the zone. An unknown name such as "Central" throws a RangeError there. */
+export function isValidTimeZone(zone: unknown): zone is string {
+  if (typeof zone !== "string" || zone.length === 0 || zone.length > 64) return false;
+  try {
+    new Intl.DateTimeFormat("en-US", { timeZone: zone });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
+/** Each validator returns the value to store, or null when the input is not allowed. */
+type Validator = (raw: unknown) => string | null;
+
+function intIn(min: number, max: number): Validator {
+  return (raw) => {
+    let value = Number.NaN;
+    if (typeof raw === "number") value = raw;
+    else if (typeof raw === "string" && /^-?\d+$/.test(raw.trim())) value = Number(raw.trim());
+    return Number.isSafeInteger(value) && value >= min && value <= max ? String(value) : null;
+  };
+}
+
+const bool: Validator = (raw) => {
+  if (raw === true || raw === "true") return "true";
+  if (raw === false || raw === "false") return "false";
+  return null;
+};
+
+const timezone: Validator = (raw) => (isValidTimeZone(raw) ? raw : null);
+
+/** Settings a person may change, through the Settings page or PATCH /api/settings. */
+const USER_SETTINGS: Record<string, Validator> = {
+  cushion_cents: intIn(0, MAX_ABS_CENTS),
+  match_window_days: intIn(1, 14),
+  pending_link_days: intIn(1, 14),
+  stale_manual_days: intIn(1, 90),
+  sync_enabled: bool,
+  timezone,
+  flex_days: intIn(0, 10),
+  alert_hour: intIn(0, 23),
+  reminder_hour: intIn(0, 23),
+  quiet_hour: intIn(0, 23),
+  heads_up_days: intIn(1, 14),
+  forecast_days: intIn(14, 90),
+  display_days: intIn(7, 45),
+};
+
+function read(map: Map<string, string>, key: string, fallback: number): number {
+  const valid = USER_SETTINGS[key](map.get(key));
+  return valid === null ? fallback : Number(valid);
+}
+
+/** A stored value that fails its check falls back to the default, so one bad row cannot break every page. */
 export async function loadSettings(db: D1Database): Promise<Settings> {
   const rows = await all<{ key: string; value: string }>(db, "SELECT key, value FROM settings");
   const map = new Map(rows.map((row) => [row.key, row.value]));
+  const zone = map.get("timezone");
   return {
-    cushionCents: num(map, "cushion_cents", 2500),
-    matchWindowDays: num(map, "match_window_days", 3),
-    pendingLinkDays: num(map, "pending_link_days", 5),
-    staleManualDays: num(map, "stale_manual_days", 10),
+    cushionCents: read(map, "cushion_cents", 2500),
+    matchWindowDays: read(map, "match_window_days", 3),
+    pendingLinkDays: read(map, "pending_link_days", 5),
+    staleManualDays: read(map, "stale_manual_days", 10),
     syncEnabled: (map.get("sync_enabled") ?? "true") === "true",
-    timezone: map.get("timezone") || "America/Chicago",
-    flexDays: num(map, "flex_days", 2),
-    alertHour: num(map, "alert_hour", 16),
-    reminderHour: num(map, "reminder_hour", 8),
-    quietHour: num(map, "quiet_hour", 2),
-    headsUpDays: num(map, "heads_up_days", 3),
-    forecastDays: num(map, "forecast_days", 45),
-    displayDays: num(map, "display_days", 14),
+    timezone: isValidTimeZone(zone) ? zone : DEFAULT_TIMEZONE,
+    flexDays: read(map, "flex_days", 2),
+    alertHour: read(map, "alert_hour", 16),
+    reminderHour: read(map, "reminder_hour", 8),
+    quietHour: read(map, "quiet_hour", 2),
+    headsUpDays: read(map, "heads_up_days", 3),
+    forecastDays: read(map, "forecast_days", 45),
+    displayDays: read(map, "display_days", 14),
     syncBackoffUntil: map.get("sync_backoff_until") || null,
   };
 }
 
-const ALLOWED = new Set([
-  "cushion_cents",
-  "match_window_days",
-  "pending_link_days",
-  "stale_manual_days",
-  "sync_enabled",
-  "timezone",
-  "flex_days",
-  "alert_hour",
-  "reminder_hour",
-  "quiet_hour",
-  "heads_up_days",
-  "forecast_days",
-  "display_days",
-  "sync_backoff_until",
-]);
+export type SaveResult = { ok: true } | { ok: false; error: "bad_settings"; key: string };
 
-export async function putSetting(db: D1Database, key: string, value: string): Promise<void> {
-  if (!ALLOWED.has(key)) throw new Error("bad_settings");
+/** Checks every entry first, then writes them all in one batch. One bad entry writes nothing. */
+export async function saveSettings(db: D1Database, entries: Record<string, unknown>): Promise<SaveResult> {
+  const clean: [string, string][] = [];
+  for (const [key, raw] of Object.entries(entries)) {
+    const validator = Object.hasOwn(USER_SETTINGS, key) ? USER_SETTINGS[key] : undefined;
+    const value = validator ? validator(raw) : null;
+    if (value === null) return { ok: false, error: "bad_settings", key };
+    clean.push([key, value]);
+  }
+  await runBatch(
+    db,
+    clean.map(([key, value]) =>
+      stmt(db, "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value", key, value),
+    ),
+  );
+  return { ok: true };
+}
+
+/** Internal: set by the sync job when SimpleFIN asks Penny to wait. Not writable through the API. */
+export async function setSyncBackoffUntil(db: D1Database, iso: string): Promise<void> {
   await exec(
     db,
-    "INSERT INTO settings (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
-    key,
-    value,
+    "INSERT INTO settings (key, value) VALUES ('sync_backoff_until', ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+    iso,
   );
 }

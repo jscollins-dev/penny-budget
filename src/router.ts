@@ -5,7 +5,7 @@ import type { AppEnv } from "./env";
 import { ERROR_TEXT, accountPage, accountsPage, billsPage, budgetPage, reviewPage, settingsPage, moneyInputValue } from "./html";
 import { rebuildForecast, runSimpleFinSync, sendTestAlert } from "./jobs";
 import { balances, computeBudget, projections, requestsSince, reviewItems, todayIn, type AccountRow } from "./read";
-import { loadSettings, putSetting } from "./settings";
+import { loadSettings, saveSettings } from "./settings";
 import {
   adjustBalance,
   categorize,
@@ -326,15 +326,17 @@ async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Pro
     const form = await fields(request);
     const cushion = parseMoney(form.get("cushion") ?? "");
     if (cushion === null || cushion < 0) return redirect("/settings?error=bad_settings");
-    await putSetting(env.DB, "cushion_cents", String(cushion));
-    await putSetting(env.DB, "match_window_days", String(clamp(form.get("match_window_days"), 1, 14, 3)));
-    await putSetting(env.DB, "flex_days", String(clamp(form.get("flex_days"), 0, 10, 2)));
-    await putSetting(env.DB, "alert_hour", String(clamp(form.get("alert_hour"), 0, 23, 16)));
-    await putSetting(env.DB, "reminder_hour", String(clamp(form.get("reminder_hour"), 0, 23, 8)));
-    await putSetting(env.DB, "quiet_hour", String(clamp(form.get("quiet_hour"), 0, 23, 2)));
-    await putSetting(env.DB, "timezone", (form.get("timezone") || "America/Chicago").slice(0, 64));
-    await putSetting(env.DB, "sync_enabled", form.get("sync_enabled") === "on" ? "true" : "false");
-    return redirect("/settings");
+    const saved = await saveSettings(env.DB, {
+      cushion_cents: cushion,
+      match_window_days: clamp(form.get("match_window_days"), 1, 14, 3),
+      flex_days: clamp(form.get("flex_days"), 0, 10, 2),
+      alert_hour: clamp(form.get("alert_hour"), 0, 23, 16),
+      reminder_hour: clamp(form.get("reminder_hour"), 0, 23, 8),
+      quiet_hour: clamp(form.get("quiet_hour"), 0, 23, 2),
+      timezone: (form.get("timezone") ?? "").trim() || "America/Chicago",
+      sync_enabled: form.get("sync_enabled") === "on",
+    });
+    return redirect(saved.ok ? "/settings" : "/settings?error=bad_settings");
   }
   if (request.method === "POST" && path === "/sync") {
     const denied = mustWrite(actor);
@@ -604,12 +606,10 @@ async function api(request: Request, env: AppEnv, actor: Actor, url: URL): Promi
   if (request.method === "PATCH" && path === "/api/settings") {
     const denied = mustWrite(actor);
     if (denied) return denied;
-    const body = await readJson<Record<string, string>>(request);
-    try {
-      for (const [key, value] of Object.entries(body)) await putSetting(env.DB, key, String(value));
-    } catch {
-      return json({ error: "bad_settings" }, 400);
-    }
+    const body = await readJson<unknown>(request);
+    if (body === null || typeof body !== "object" || Array.isArray(body)) return json({ error: "bad_settings" }, 400);
+    const saved = await saveSettings(env.DB, body as Record<string, unknown>);
+    if (!saved.ok) return json({ error: saved.error, key: saved.key }, 400);
     return json(await loadSettings(env.DB));
   }
   if (request.method === "POST" && path === "/api/sync") {

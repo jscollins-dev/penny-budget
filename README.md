@@ -171,7 +171,7 @@ All routes are under `/api`. Responses are JSON. Writes expect `application/json
 | GET | `/api/alerts` | Recent alerts. |
 | POST | `/api/alerts/:id/resolve` | Mark one done. |
 | GET | `/api/settings` | Current settings. |
-| PATCH | `/api/settings` | Known keys only, such as `cushion_cents`. |
+| PATCH | `/api/settings` | Known keys only, such as `cushion_cents`. Each value is checked: hours are whole numbers 0-23, day counts have limits, `timezone` must be a zone name such as `America/New_York`. One bad value returns 400 `bad_settings` with its `key`, and nothing is saved. |
 | POST | `/api/sync` | Pull SimpleFIN now. Counts against the cap. |
 | GET | `/api/sync/runs` | Recent pulls. |
 | GET | `/api/push/public-key` | VAPID public key. |

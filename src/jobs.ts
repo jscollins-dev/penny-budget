@@ -16,7 +16,7 @@ import { all, exec, first, nid, nowIso, runBatch, stmt } from "./db";
 import type { AppEnv } from "./env";
 import { log } from "./log";
 import { balances, todayIn, type AccountRow } from "./read";
-import { loadSettings, putSetting, type Settings } from "./settings";
+import { loadSettings, setSyncBackoffUntil, type Settings } from "./settings";
 import { sendWebPush } from "./webpush";
 
 interface SfTransaction {
@@ -96,7 +96,7 @@ export async function runSimpleFinSync(env: AppEnv, source: "schedule" | "manual
     const pulled = await pullSimpleFin(env.SIMPLEFIN_ACCESS_URL, startUnix);
     if (!pulled.ok) {
       if (pulled.code === "quota") {
-        await putSetting(env.DB, "sync_backoff_until", new Date(Date.now() + 6 * 3600 * 1000).toISOString());
+        await setSyncBackoffUntil(env.DB, new Date(Date.now() + 6 * 3600 * 1000).toISOString());
         await raise(env, {
           kind: "quota",
           key: `quota|${todayIn(settings.timezone)}`,
@@ -126,7 +126,7 @@ export async function runSimpleFinSync(env: AppEnv, source: "schedule" | "manual
     await completeRun(env, runId, true, pulled.warning, pulled.rowsSeen, inserted);
     if (pulled.warning === "quota" || pulled.warning === "con.auth") {
       if (pulled.warning === "quota") {
-        await putSetting(env.DB, "sync_backoff_until", new Date(Date.now() + 6 * 3600 * 1000).toISOString());
+        await setSyncBackoffUntil(env.DB, new Date(Date.now() + 6 * 3600 * 1000).toISOString());
       }
       await raise(env, pulled.warning === "quota"
         ? {
