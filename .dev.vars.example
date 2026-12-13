@@ -1,0 +1,24 @@
+# Copy to .dev.vars for `wrangler dev`. Never commit .dev.vars.
+# Production secrets are set with `wrangler secret put`, not with this file.
+# Leave a value blank to disable that feature locally.
+
+# Local only. Production wrangler.jsonc sets this to "true".
+REQUIRE_ACCESS=false
+
+# SimpleFIN Access URL. It contains the bridge username and password.
+SIMPLEFIN_ACCESS_URL=
+
+# Cloudflare Access. Both are required when REQUIRE_ACCESS=true.
+# Team domain is the subdomain only, such as "your-team".
+CF_ACCESS_TEAM_DOMAIN=
+CF_ACCESS_AUD=
+
+# Web Push. Generate with `npm run vapid`. The public key is not a credential,
+# but it is per-install, so it stays in secrets with the private key.
+VAPID_PUBLIC_KEY=
+VAPID_PRIVATE_KEY=
+VAPID_SUBJECT=mailto:you@example.com
+
+# Cloudflare Email Routing sender, and the verified destination.
+EMAIL_FROM=
+ALERT_EMAIL=

@@ -1,0 +1,48 @@
+{
+  "$schema": "./node_modules/wrangler/config-schema.json",
+  "name": "penny",
+  "main": "src/index.ts",
+  "compatibility_date": "2026-12-13",
+  "compatibility_flags": ["nodejs_compat"],
+  "observability": {
+    "enabled": true,
+    "logs": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": true,
+      "head_sampling_rate": 1
+    }
+  },
+  "assets": {
+    "directory": "./public",
+    "binding": "ASSETS",
+    // The Worker checks auth, then serves static files itself.
+    "run_worker_first": true
+  },
+  "vars": {
+    // Deployed default. .dev.vars may set false for local development only.
+    "REQUIRE_ACCESS": "true"
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "penny",
+      // Replace with the id from `wrangler d1 create penny`.
+      "database_id": "00000000-0000-0000-0000-000000000000",
+      "migrations_dir": "migrations"
+    }
+  ],
+  "send_email": [
+    {
+      "name": "EMAIL"
+    }
+  ],
+  // One hourly cron does everything. At :17 past each hour the handler pulls SimpleFIN
+  // (except in the quiet hour) and, when the local hour in the Settings timezone is the
+  // alert hour or the reminder hour, sends that alert. Any timezone and hour works.
+  "triggers": {
+    "crons": ["17 * * * *"]
+  }
+}

@@ -1,0 +1,23 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: npm
+      - run: npm ci
+      - run: npm test
+      # The same suite with the clock a year ahead, late in the evening in US Central time, so a test
+      # that leans on today's date fails here before the calendar gets there.
+      - name: npm test with the clock faked ahead
+        run: PENNY_FAKE_NOW="$(date -u -d '+400 days' +%Y-%m-%dT05:30:00Z)" npm test
+      - run: npm run typecheck
+      - run: bash tools/secret-scan.sh
