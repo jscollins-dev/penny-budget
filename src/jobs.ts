@@ -517,7 +517,10 @@ async function linkFreshTransfers(db: D1Database, freshIds: string[]): Promise<v
     if (!a || !b) continue;
     const outflow = a.amountCents < 0 ? a.id : b.id;
     const inflow = a.amountCents < 0 ? b.id : a.id;
-    statements.push(stmt(db, "INSERT INTO transfers (id, outflow_id, inflow_id, created_at) VALUES (?, ?, ?, ?)", nid(), outflow, inflow, nowIso()));
+    // One line can be the only match of two others. The unique indexes keep the first link; the rest are skipped.
+    statements.push(
+      stmt(db, "INSERT INTO transfers (id, outflow_id, inflow_id, created_at) VALUES (?, ?, ?, ?) ON CONFLICT DO NOTHING", nid(), outflow, inflow, nowIso()),
+    );
   }
   await runBatch(db, statements);
 }

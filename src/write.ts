@@ -365,15 +365,61 @@ export async function createTransfer(
   return { ok: true };
 }
 
-export async function linkTransfer(db: D1Database, actor: string, outflowId: string, inflowId: string): Promise<Op> {
-  const out = await first<{ amount_cents: number }>(db, "SELECT amount_cents FROM transactions WHERE id = ?", outflowId);
-  const inn = await first<{ amount_cents: number }>(db, "SELECT amount_cents FROM transactions WHERE id = ?", inflowId);
-  if (!out || !inn || out.amount_cents !== -inn.amount_cents) return { ok: false, error: "not_found" };
+/**
+ * Links two existing lines as one transfer. The outflow must be negative, the inflow its exact
+ * opposite, the lines in different accounts, both live (pending or posted), and neither already linked.
+ * Categories follow createTransfer: a transfer that leaves the budget (on-budget to tracking) is
+ * spending and keeps the outflow's category, or takes `categoryId`; without either it is refused.
+ * A transfer into the budget keeps the inflow's category. Between two on-budget or two tracking
+ * accounts, both lines lose their category.
+ */
+export async function linkTransfer(db: D1Database, actor: string, outflowId: string, inflowId: string, categoryId: string | null = null): Promise<Op> {
+  if (!outflowId || !inflowId || outflowId === inflowId) return { ok: false, error: "not_found" };
+  const rows = await all<{ id: string; account_id: string; amount_cents: number; category_id: string | null; status: string; kind: string }>(
+    db,
+    `SELECT t.id, t.account_id, t.amount_cents, t.category_id, t.status, a.kind
+     FROM transactions t JOIN accounts a ON a.id = t.account_id WHERE t.id IN (?, ?)`,
+    outflowId,
+    inflowId,
+  );
+  const out = rows.find((row) => row.id === outflowId);
+  const inn = rows.find((row) => row.id === inflowId);
+  if (!out || !inn) return { ok: false, error: "not_found" };
+  if (!["pending", "posted"].includes(out.status) || !["pending", "posted"].includes(inn.status)) return { ok: false, error: "not_found" };
+  if (out.amount_cents >= 0 || inn.amount_cents !== -out.amount_cents) return { ok: false, error: "bad_pair" };
+  if (out.account_id === inn.account_id) return { ok: false, error: "same_account" };
+  const linked = await first<{ id: string }>(
+    db,
+    "SELECT id FROM transfers WHERE outflow_id IN (?, ?) OR inflow_id IN (?, ?) LIMIT 1",
+    outflowId,
+    inflowId,
+    outflowId,
+    inflowId,
+  );
+  if (linked) return { ok: false, error: "already_linked" };
+  if (categoryId) {
+    const category = await first(db, "SELECT id FROM categories WHERE id = ?", categoryId);
+    if (!category) return { ok: false, error: "not_found" };
+  }
+  const leavesBudget = out.kind === "on_budget" && inn.kind !== "on_budget";
+  const entersBudget = out.kind !== "on_budget" && inn.kind === "on_budget";
+  const outCategory = leavesBudget ? categoryId ?? out.category_id : null;
+  if (leavesBudget && !outCategory) return { ok: false, error: "needs_category" };
+  const inCategory = entersBudget ? inn.category_id : null;
   const stamp = nowIso();
   await runBatch(db, [
-    stmt(db, "UPDATE transactions SET category_id = NULL, updated_at = ? WHERE id IN (?, ?)", stamp, outflowId, inflowId),
+    stmt(db, "UPDATE transactions SET category_id = ?, updated_at = ? WHERE id = ?", outCategory, stamp, outflowId),
+    stmt(db, "UPDATE transactions SET category_id = ?, updated_at = ? WHERE id = ?", inCategory, stamp, inflowId),
     stmt(db, "INSERT INTO transfers (id, outflow_id, inflow_id, created_at) VALUES (?, ?, ?, ?)", nid(), outflowId, inflowId, stamp),
-    auditStmt(db, actor, "link_transfer", "transfer", outflowId, null, { inflowId }),
+    auditStmt(
+      db,
+      actor,
+      "link_transfer",
+      "transfer",
+      outflowId,
+      { outCategory: out.category_id, inCategory: inn.category_id },
+      { inflowId, outCategory, inCategory },
+    ),
   ]);
   return { ok: true };
 }

@@ -30,7 +30,7 @@ Amounts are integer cents. Ready to Assign is on-budget cash minus the available
 
 During the month, overspending stays in that category and Ready to Assign does not move. At the next month, a negative available becomes zero, and Ready to Assign drops by that amount. Positive available carries forward.
 
-A transfer between two on-budget accounts is two linked lines and does not need a category. A transfer to a tracking account is spending and needs one. An outflow with no category reduces Ready to Assign until you give it a job.
+A transfer between two on-budget accounts is two linked lines and does not need a category. A transfer to a tracking account is spending and needs one, both when you record it and when you link two bank lines as one transfer. An outflow with no category reduces Ready to Assign until you give it a job.
 
 On the first import, a category's available is the balance brought over from YNAB. Later assignments and activity change it from there. The import script checks Penny against YNAB and stops if the current month does not match.
 
@@ -167,7 +167,7 @@ All routes are under `/api`. Responses are JSON. A `POST`, `PUT` or `PATCH` must
 | POST | `/api/transactions` | Add a manual line. |
 | POST | `/api/transactions/:id/category` | `{ category_id }` |
 | DELETE | `/api/transactions/:id` | Delete a pending manual line. |
-| POST | `/api/transfers` | Record or link a transfer. |
+| POST | `/api/transfers` | Record a transfer with `{ from_account_id, to_account_id, amount_cents, date, payee, category_id }`, or link two existing lines with `{ outflow_id, inflow_id, category_id }`. A link needs a negative outflow, an inflow of the same size in another account, and neither line already linked (400 `bad_pair`, `same_account` or `already_linked`). A link from an on-budget account to a tracking account keeps the outflow's category or takes `category_id`, and returns 400 `needs_category` without one. |
 | GET | `/api/bills` | Bills. |
 | POST | `/api/bills` | Create one. |
 | PATCH | `/api/bills/:id` | Update one. |

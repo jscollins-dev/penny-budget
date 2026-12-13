@@ -351,7 +351,7 @@ async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Pro
     const denied = mustWrite(actor);
     if (denied) return denied;
     const form = await fields(request);
-    const result = await linkTransfer(env.DB, actor.id, form.get("outflow_id") ?? "", form.get("inflow_id") ?? "");
+    const result = await linkTransfer(env.DB, actor.id, form.get("outflow_id") ?? "", form.get("inflow_id") ?? "", form.get("category_id") || null);
     return redirect(result.ok ? "/review" : `/review?error=${result.error}`);
   }
   if (request.method === "POST" && path === "/review/dismiss") {
@@ -572,7 +572,7 @@ async function api(request: Request, env: AppEnv, actor: Actor, url: URL): Promi
     const body = await readJson<{ from_account_id?: string; to_account_id?: string; amount_cents?: unknown; date?: string; payee?: string; category_id?: string | null; outflow_id?: string; inflow_id?: string }>(request);
     if (!body.outflow_id && !requireCents(body.amount_cents)) return json({ error: "bad_amount" }, 400);
     const result = body.outflow_id
-      ? await linkTransfer(env.DB, actor.id, body.outflow_id, body.inflow_id ?? "")
+      ? await linkTransfer(env.DB, actor.id, body.outflow_id, body.inflow_id ?? "", body.category_id ?? null)
       : await createTransfer(env.DB, actor.id, {
           fromId: body.from_account_id ?? "",
           toId: body.to_account_id ?? "",
