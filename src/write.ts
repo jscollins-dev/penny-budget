@@ -462,18 +462,20 @@ export async function skipOccurrence(db: D1Database, actor: string, id: string):
 }
 
 export async function matchStaged(db: D1Database, actor: string, manualId: string, simplefinId: string): Promise<Op> {
-  const staged = await first<{ account_id: string; posted_on: string; amount_cents: number }>(
-    db,
-    "SELECT account_id, posted_on, amount_cents FROM staged_bank WHERE simplefin_id = ?",
-    simplefinId,
-  );
   const manual = await first<{ account_id: string; amount_cents: number; source: string; status: string }>(
     db,
     "SELECT account_id, amount_cents, source, status FROM transactions WHERE id = ?",
     manualId,
   );
-  if (!staged || !manual || manual.source !== "manual" || manual.status !== "pending") return { ok: false, error: "not_found" };
-  if (staged.account_id !== manual.account_id || staged.amount_cents !== manual.amount_cents) return { ok: false, error: "not_found" };
+  if (!manual || manual.source !== "manual" || manual.status !== "pending") return { ok: false, error: "not_found" };
+  // A bank id is unique only within its account, so the staged row is looked up in the manual entry's account.
+  const staged = await first<{ posted_on: string; amount_cents: number }>(
+    db,
+    "SELECT posted_on, amount_cents FROM staged_bank WHERE account_id = ? AND simplefin_id = ?",
+    manual.account_id,
+    simplefinId,
+  );
+  if (!staged || staged.amount_cents !== manual.amount_cents) return { ok: false, error: "not_found" };
   await runBatch(db, [
     stmt(
       db,
@@ -483,16 +485,19 @@ export async function matchStaged(db: D1Database, actor: string, manualId: strin
       nowIso(),
       manualId,
     ),
-    stmt(db, "DELETE FROM staged_bank WHERE simplefin_id = ?", simplefinId),
+    stmt(db, "DELETE FROM staged_bank WHERE account_id = ? AND simplefin_id = ?", manual.account_id, simplefinId),
     auditStmt(db, actor, "match", "transaction", manualId, null, { simplefinId }),
   ]);
   return { ok: true };
 }
 
 export async function keepBoth(db: D1Database, actor: string, manualId: string, simplefinId: string): Promise<Op> {
+  const manual = await first<{ account_id: string; source: string }>(db, "SELECT account_id, source FROM transactions WHERE id = ?", manualId);
+  if (!manual || manual.source !== "manual") return { ok: false, error: "not_found" };
   const staged = await first<{ account_id: string; posted_on: string; amount_cents: number; payee: string }>(
     db,
-    "SELECT account_id, posted_on, amount_cents, payee FROM staged_bank WHERE simplefin_id = ?",
+    "SELECT account_id, posted_on, amount_cents, payee FROM staged_bank WHERE account_id = ? AND simplefin_id = ?",
+    manual.account_id,
     simplefinId,
   );
   if (!staged) return { ok: false, error: "not_found" };
@@ -518,7 +523,7 @@ export async function keepBoth(db: D1Database, actor: string, manualId: string, 
       simplefinId,
       stamp,
     ),
-    stmt(db, "DELETE FROM staged_bank WHERE simplefin_id = ?", simplefinId),
+    stmt(db, "DELETE FROM staged_bank WHERE account_id = ? AND simplefin_id = ?", staged.account_id, simplefinId),
     auditStmt(db, actor, "keep_both", "transaction", manualId, null, { simplefinId }),
   ]);
   return { ok: true };

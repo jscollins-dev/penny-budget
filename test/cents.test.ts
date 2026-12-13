@@ -191,6 +191,7 @@ describe("integer cents in the schema (0002)", () => {
   it("rejects a REAL in money columns", () => {
     const db = freshDb();
     addAccount(db, "checking");
+    addCategory(db, "c");
     expect(() =>
       db.run(
         `INSERT INTO transactions (id, account_id, posted_on, amount_cents, status, source, created_at, updated_at)

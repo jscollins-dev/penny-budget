@@ -62,7 +62,9 @@ Copy the database id into `wrangler.jsonc` (`d1_databases[0].database_id`). The 
 npm run db:migrate
 ```
 
-That applies `migrations/` to the remote D1 database.
+That applies `migrations/` to the remote D1 database. Wrangler records which files have run, so apply them only with this command, not by hand.
+
+Upgrading an existing Penny: take a D1 Time Travel bookmark or an export first. `0006_integrity.sql` adds foreign keys, one link per transfer line, and indexes. If an existing row breaks one of those rules (a second link for an already linked line, or a row that points at a deleted line, category or bill), the migration copies that row into `audit_log` with actor `migration` and removes it, so the upgrade cannot fail on it. The app cannot create such rows, so normally nothing is removed. Check with `SELECT * FROM audit_log WHERE actor = 'migration'`.
 
 ### 2. Email
 
