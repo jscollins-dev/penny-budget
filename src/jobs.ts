@@ -9,13 +9,12 @@ import {
   shortfallCents,
   windowLowest,
   type BillSpec,
-  type ForecastEvent,
 } from "./domain/forecast";
 import { SIMPLEFIN_DAILY_CAP, planSync, planTransfers, shouldRunScheduledSync, syncStartUnix, type BankRow, type LedgerTx } from "./domain/sync";
 import { all, exec, first, nid, nowIso, runBatch, stmt } from "./db";
 import type { AppEnv } from "./env";
 import { log } from "./log";
-import { balances, todayIn, type AccountRow } from "./read";
+import { balances, forecastEvents, todayIn, type AccountRow } from "./read";
 import { loadSettings, setSyncBackoffUntil, type Settings } from "./settings";
 import { sendWebPush } from "./webpush";
 
@@ -653,27 +652,11 @@ export async function dispatchAlerts(env: AppEnv, reason: "sync" | "afternoon" |
   const settings = await loadSettings(env.DB);
   const today = todayIn(settings.timezone);
   const info = await balances(env.DB, settings);
-  const occurrences = await all<{
-    occurs_on: string;
-    amount_cents: number;
-    status: ForecastEvent["status"];
-    name: string;
-    direction: "outflow" | "income";
-    account_id: string | null;
-  }>(
-    env.DB,
-    `SELECT o.occurs_on, o.amount_cents, o.status, b.name, b.direction, b.account_id
-     FROM bill_occurrences o JOIN bills b ON b.id = o.bill_id
-     WHERE o.occurs_on >= ? AND o.occurs_on <= ?`,
-    today,
-    addDays(today, settings.forecastDays - 1),
-  );
+  const occurrences = await forecastEvents(env.DB, today, settings.forecastDays);
   const summaries: { id: string; label: string; lowestCents: number; moveCents: number; kind: ReturnType<typeof shortfallKind>; billName: string | null; billAmount: number | null; balance: number; asOf: string | null; draft: string }[] = [];
   for (const account of info.accounts) {
     if (account.kind !== "on_budget") continue;
-    const events: ForecastEvent[] = occurrences
-      .filter((row) => row.account_id === account.id)
-      .map((row) => ({ date: row.occurs_on, name: row.name, amountCents: row.amount_cents, direction: row.direction, status: row.status }));
+    const events = occurrences.filter((row) => row.accountId === account.id);
     const projection = projectBalance(info.balance.get(account.id) ?? 0, today, settings.forecastDays, events);
     const window = windowLowest(projection, today, settings.headsUpDays);
     const move = shortfallCents(window.lowestCents, settings.cushionCents);

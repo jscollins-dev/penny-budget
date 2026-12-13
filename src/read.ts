@@ -456,34 +456,11 @@ export interface ProjectionView {
 export async function projections(db: D1Database, today: string, dayCount: number): Promise<ProjectionView[]> {
   const settings = await loadSettings(db);
   const info = await balances(db, settings);
-  const end = addDays(today, dayCount - 1);
-  const rows = await all<{
-    occurs_on: string;
-    amount_cents: number;
-    status: ForecastEvent["status"];
-    name: string;
-    direction: "outflow" | "income";
-    account_id: string | null;
-  }>(
-    db,
-    `SELECT o.occurs_on, o.amount_cents, o.status, b.name, b.direction, b.account_id
-     FROM bill_occurrences o JOIN bills b ON b.id = o.bill_id
-     WHERE o.occurs_on >= ? AND o.occurs_on <= ?`,
-    today,
-    end,
-  );
+  const rows = await forecastEvents(db, today, dayCount);
   const views: ProjectionView[] = [];
   for (const account of info.accounts) {
     if (account.kind !== "on_budget") continue;
-    const events: ForecastEvent[] = rows
-      .filter((row) => row.account_id === account.id)
-      .map((row) => ({
-        date: row.occurs_on,
-        name: row.name,
-        amountCents: row.amount_cents,
-        direction: row.direction,
-        status: row.status,
-      }));
+    const events = rows.filter((row) => row.accountId === account.id);
     const projection = projectBalance(info.balance.get(account.id) ?? 0, today, dayCount, events);
     const window = windowLowest(projection, today, dayCount - 1);
     const move = shortfallCents(window.lowestCents, settings.cushionCents);
@@ -506,6 +483,47 @@ export async function projections(db: D1Database, today: string, dayCount: numbe
     });
   }
   return views;
+}
+
+/** How far back an unpaid bill still counts against today's balance. */
+export const LATE_LOOKBACK_DAYS = 7;
+
+/**
+ * The bill events for a projection from `today`. Occurrences dated today and later appear on their
+ * own day. An occurrence that is `late` (its day has passed and no bank line marked it paid) from
+ * the last LATE_LOOKBACK_DAYS days is moved onto today, so an autopay bill that has not cleared yet
+ * still counts against the balance. Only bills with a payee pattern take part: without one Penny
+ * cannot see the payment, and a bill that was paid would be counted twice. Skip the occurrence on
+ * Bills to drop it from the forecast.
+ */
+export async function forecastEvents(db: D1Database, today: string, dayCount: number): Promise<(ForecastEvent & { accountId: string | null })[]> {
+  const rows = await all<{
+    occurs_on: string;
+    amount_cents: number;
+    status: ForecastEvent["status"];
+    name: string;
+    direction: "outflow" | "income";
+    account_id: string | null;
+  }>(
+    db,
+    `SELECT o.occurs_on, o.amount_cents, o.status, b.name, b.direction, b.account_id
+     FROM bill_occurrences o JOIN bills b ON b.id = o.bill_id
+     WHERE (o.occurs_on >= ? AND o.occurs_on <= ?)
+        OR (o.status = 'late' AND o.occurs_on >= ? AND o.occurs_on < ? AND b.payee_pattern != '' AND b.active = 1)
+     ORDER BY o.occurs_on`,
+    today,
+    addDays(today, dayCount - 1),
+    addDays(today, -LATE_LOOKBACK_DAYS),
+    today,
+  );
+  return rows.map((row) => ({
+    date: row.occurs_on < today ? today : row.occurs_on,
+    name: row.name,
+    amountCents: row.amount_cents,
+    direction: row.direction,
+    status: row.status,
+    accountId: row.account_id,
+  }));
 }
 
 export function todayIn(timeZone: string, now = new Date()): string {
