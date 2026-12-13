@@ -36,7 +36,9 @@ describe("rebuildForecast against D1", () => {
     const db = withMonthlyBill(15);
     await rebuildForecast(db);
     db.run("INSERT INTO bill_occurrences (id, bill_id, nominal_on, amount_cents, status) VALUES ('past', 'rent', ?, 120000, 'expected')", addDays(today(), -3));
-    db.run("INSERT INTO bill_occurrences (id, bill_id, nominal_on, amount_cents, status) VALUES ('skip', 'rent', ?, 120000, 'skipped')", addDays(today(), 1));
+    // A day soon that is neither the old nor the new bill day, so it never collides with a planned row.
+    const skipDay = [1, 2, 3].map((n) => addDays(today(), n)).find((date) => !["15", "20"].includes(date.slice(8, 10)))!;
+    db.run("INSERT INTO bill_occurrences (id, bill_id, nominal_on, amount_cents, status) VALUES ('skip', 'rent', ?, 120000, 'skipped')", skipDay);
     db.run("UPDATE bills SET schedule_day = 20, amount_cents = 125000");
     await rebuildForecast(db);
     const rows = db.rows<{ id: string; nominal_on: string; status: string; amount_cents: number }>("SELECT id, nominal_on, status, amount_cents FROM bill_occurrences ORDER BY nominal_on");

@@ -13,6 +13,7 @@ import {
   validateImport,
   type BillInput,
 } from "../src/write";
+import { todayIn } from "../src/read";
 import { createTestDb } from "./helpers/d1.mjs";
 import { MONTH, TODAY, addAccount, addCategory, count, envFor, freshDb } from "./helpers/seed";
 
@@ -116,7 +117,9 @@ describe("JSON API amount checks", () => {
   it("accepts an integer amount", async () => {
     const db = freshDb();
     addCategory(db, "rent");
-    expect(await post(db, "/api/budget/assign", { category_id: "rent", month: MONTH, assigned_cents: 5_000 })).toEqual({
+    // The month must be this month or next by the real clock, so it comes from the clock, not a fixed date.
+    const month = todayIn("America/Chicago").slice(0, 7);
+    expect(await post(db, "/api/budget/assign", { category_id: "rent", month, assigned_cents: 5_000 })).toEqual({
       status: 200,
       body: { ok: true },
     });
