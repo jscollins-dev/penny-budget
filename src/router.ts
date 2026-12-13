@@ -45,9 +45,24 @@ export async function route(request: Request, env: AppEnv): Promise<Response> {
   }
   const auth = await authenticate(request, env, env.DB);
   if (auth instanceof Response) return auth;
-  if (url.pathname.startsWith("/api/")) return api(request, env, auth, url);
-  return pages(request, env, auth, url);
+  try {
+    if (url.pathname.startsWith("/api/")) return await api(request, env, auth, url);
+    return await pages(request, env, auth, url);
+  } catch (error) {
+    if (error instanceof BadRequest) return json({ error: error.code }, error.status);
+    throw error;
+  }
 }
+
+/** A request body Penny will not read or parse. Returned as a 4xx instead of the generic 500. */
+class BadRequest extends Error {
+  constructor(readonly code: string, readonly status: number) {
+    super(code);
+  }
+}
+
+const JSON_BODY_LIMIT = 2_000_000;
+const FORM_BODY_LIMIT = 100_000;
 
 /**
  * CSRF defense for state-changing requests. A request with a bearer token is exempt: a browser
@@ -883,14 +898,46 @@ function clamp(value: string | null, min: number, max: number, fallback: number)
 }
 
 async function fields(request: Request): Promise<URLSearchParams> {
-  return new URLSearchParams(await request.text());
+  return new URLSearchParams(await readBody(request, FORM_BODY_LIMIT));
 }
 
+/**
+ * Reads at most `limit` bytes. A declared `content-length` over the limit is refused before
+ * anything is read, and a body without one (chunked) is cut off as soon as it passes the limit.
+ */
+async function readBody(request: Request, limit: number): Promise<string> {
+  const declared = request.headers.get("content-length");
+  if (declared !== null && Number(declared) > limit) throw new BadRequest("body_too_large", 413);
+  if (!request.body) return "";
+  const reader = request.body.getReader();
+  const decoder = new TextDecoder();
+  let total = 0;
+  let text = "";
+  for (;;) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    total += value.byteLength;
+    if (total > limit) {
+      await reader.cancel();
+      throw new BadRequest("body_too_large", 413);
+    }
+    text += decoder.decode(value, { stream: true });
+  }
+  return text + decoder.decode();
+}
+
+/** An empty body is `{}`. Malformed JSON, or JSON that is not an object or array, is 400 `bad_json`. */
 async function readJson<T>(request: Request): Promise<T> {
-  const text = await request.text();
-  if (!text) return {} as T;
-  if (text.length > 2_000_000) throw new Error("body_too_large");
-  return JSON.parse(text) as T;
+  const text = await readBody(request, JSON_BODY_LIMIT);
+  if (!text.trim()) return {} as T;
+  let value: unknown;
+  try {
+    value = JSON.parse(text);
+  } catch {
+    throw new BadRequest("bad_json", 400);
+  }
+  if (value === null || typeof value !== "object") throw new BadRequest("bad_json", 400);
+  return value as T;
 }
 
 function json(data: unknown, status = 200): Response {

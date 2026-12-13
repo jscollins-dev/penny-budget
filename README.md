@@ -148,7 +148,7 @@ There is no AI in the app. The API is there so a tool you run can read and write
 
 ## API
 
-All routes are under `/api`. Responses are JSON. A `POST`, `PUT` or `PATCH` must send `content-type: application/json`, or it gets 415 `bad_content_type`, even when it has no body (such as `POST /api/sync`). `DELETE` needs no body. A call with `Authorization: Bearer penny_...` needs no `Origin` header; a call without one must come from Penny's own origin (see Cloudflare Access above). Every `*_cents` field must be a JSON integer within ±100,000,000,000. A fraction, a string or a missing amount returns 400 `bad_amount`. The database also refuses non-integer amounts.
+All routes are under `/api`. Responses are JSON. A `POST`, `PUT` or `PATCH` must send `content-type: application/json`, or it gets 415 `bad_content_type`, even when it has no body (such as `POST /api/sync`). `DELETE` needs no body. A body that is not valid JSON, or is JSON `null` or a bare value, returns 400 `bad_json`. A body over 2 MB returns 413 `body_too_large`; a declared `content-length` over the limit is refused before the body is read. A call with `Authorization: Bearer penny_...` needs no `Origin` header; a call without one must come from Penny's own origin (see Cloudflare Access above). Every `*_cents` field must be a JSON integer within ±100,000,000,000. A fraction, a string or a missing amount returns 400 `bad_amount`. The database also refuses non-integer amounts.
 
 | Method | Path | |
 | --- | --- | --- |
