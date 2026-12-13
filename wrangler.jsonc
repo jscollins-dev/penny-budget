@@ -4,6 +4,9 @@
   "main": "src/index.ts",
   "compatibility_date": "2026-12-13",
   "compatibility_flags": ["nodejs_compat"],
+  "workers_dev": false,
+  "preview_urls": false,
+  "routes": [{ "pattern": "budget.jscollins.co", "custom_domain": true }],
   "observability": {
     "enabled": true,
     "logs": {
@@ -30,7 +33,7 @@
       "binding": "DB",
       "database_name": "penny",
       // Replace with the id from `wrangler d1 create penny`.
-      "database_id": "00000000-0000-0000-0000-000000000000",
+      "database_id": "61047662-d671-4c50-965d-8ed9cce3e46d",
       "migrations_dir": "migrations"
     }
   ],
