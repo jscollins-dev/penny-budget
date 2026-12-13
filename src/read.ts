@@ -553,7 +553,8 @@ export const LATE_LOOKBACK_DAYS = 7;
  * the last LATE_LOOKBACK_DAYS days is moved onto today, so an autopay bill that has not cleared yet
  * still counts against the balance. Only bills with a payee pattern take part: without one Penny
  * cannot see the payment, and a bill that was paid would be counted twice. Skip the occurrence on
- * Bills to drop it from the forecast.
+ * Bills to drop it from the forecast. Late income is never counted: a paycheck that has not
+ * arrived must not hide a shortfall.
  */
 export async function forecastEvents(db: D1Database, today: string, dayCount: number): Promise<(ForecastEvent & { accountId: string | null })[]> {
   const rows = await all<{
@@ -568,7 +569,8 @@ export async function forecastEvents(db: D1Database, today: string, dayCount: nu
     `SELECT o.occurs_on, o.amount_cents, o.status, b.name, b.direction, b.account_id
      FROM bill_occurrences o JOIN bills b ON b.id = o.bill_id
      WHERE (o.occurs_on >= ? AND o.occurs_on <= ?)
-        OR (o.status = 'late' AND o.occurs_on >= ? AND o.occurs_on < ? AND b.payee_pattern != '' AND b.active = 1)
+        OR (o.status = 'late' AND o.occurs_on >= ? AND o.occurs_on < ? AND b.payee_pattern != '' AND b.active = 1
+            AND b.direction = 'outflow')
      ORDER BY o.occurs_on`,
     today,
     addDays(today, dayCount - 1),

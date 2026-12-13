@@ -84,3 +84,45 @@ describe("overdue bills in the forecast", () => {
     expect((await checking(skipped)).lowestCents).toBe(10_000);
   });
 });
+
+describe("late income", () => {
+  it("a paycheck that is late is not counted, so the real shortfall still shows", async () => {
+    const db = freshDb();
+    addAccount(db, "checking", { name: "Everyday Checking" });
+    addTx(db, "open", "checking", 1_000, { source: "opening", date: addDays(today(), -30) });
+    const bill = (name: string, cents: number, date: string, direction: "outflow" | "income", pattern: string) =>
+      createBill(db, "tester", {
+        name,
+        amountCents: cents,
+        amountRule: "fixed",
+        scheduleKind: "once",
+        scheduleDay: null,
+        scheduleMonth: null,
+        scheduleDate: date,
+        direction,
+        accountId: "checking",
+        autopay: false,
+        payeePattern: pattern,
+        categoryId: null,
+        dateCertainty: "confirmed",
+        flexDays: 0,
+        active: true,
+      });
+    expect(await bill("Paycheck", 200_000, addDays(today(), -1), "income", "example payroll")).toEqual({ ok: true });
+    expect(await bill("Rent", 150_000, addDays(today(), 1), "outflow", "landlord")).toEqual({ ok: true });
+    const payId = db.rows<{ id: string }>("SELECT id FROM bills WHERE name = 'Paycheck'")[0].id;
+    // Planned while its day was still ahead; it has not arrived.
+    db.run("INSERT INTO bill_occurrences (id, bill_id, occurs_on, amount_cents, status) VALUES ('pay', ?, ?, 200000, 'expected')", payId, addDays(today(), -1));
+    await rebuildForecast(db);
+    expect(db.rows("SELECT status FROM bill_occurrences WHERE id = 'pay'")).toEqual([{ status: "late" }]);
+
+    const view = await checking(db);
+    expect(view.days[0].events.filter((event) => event.direction === "income")).toEqual([]);
+    expect(view.lowestCents).toBe(1_000 - 150_000);
+    expect(view.lowestDate).toBe(addDays(today(), 1));
+    expect(view.moveCents).toBe(151_500);
+
+    await dispatchAlerts(envFor(db), "afternoon");
+    expect(db.rows("SELECT kind, amount_cents FROM alerts")).toEqual([{ kind: "shortfall_tomorrow", amount_cents: 151_500 }]);
+  });
+});
