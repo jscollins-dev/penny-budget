@@ -247,7 +247,7 @@ export async function computeBudget(db: D1Database, month: string, today: string
 }
 
 export interface ReviewItem {
-  kind: "new_account" | "uncategorized" | "match" | "stale" | "transfer" | "dropped" | "sync" | "bill_payment";
+  kind: "new_account" | "uncategorized" | "match" | "stale" | "transfer" | "dropped" | "sync" | "bill_payment" | "migration";
   title: string;
   detail: string;
   amountCents: number | null;
@@ -460,6 +460,16 @@ export async function reviewItems(db: D1Database, today: string): Promise<Review
     });
   }
 
+  const removed = await all<{ id: string; at: string; action: string; entity: string; entity_id: string | null; before_json: string | null }>(
+    db,
+    `SELECT id, at, action, entity, entity_id, before_json FROM audit_log WHERE actor = 'migration'
+     ORDER BY substr(at, 1, 10), entity != 'transfer', entity, entity_id, id`,
+  );
+  for (const row of removed) {
+    if (dismissedKey.has(`migration|${row.id}`)) continue;
+    items.push(migrationItem(row, txs, linked, label));
+  }
+
   const failed = await first<{ id: string; error_code: string | null; started_at: string }>(
     db,
     "SELECT id, error_code, started_at FROM sync_runs WHERE simplefin_request = 1 AND ok = 0 ORDER BY started_at DESC LIMIT 1",
@@ -474,6 +484,66 @@ export async function reviewItems(db: D1Database, today: string): Promise<Review
     });
   }
   return items;
+}
+
+function parseJson(text: string | null): Record<string, unknown> {
+  try {
+    const value = text ? JSON.parse(text) : null;
+    return value && typeof value === "object" ? (value as Record<string, unknown>) : {};
+  } catch {
+    return {};
+  }
+}
+
+/**
+ * A row an upgrade migration removed (audit_log actor 'migration'), shown once in Review until it is
+ * dismissed. A removed transfer link matters most: its lines lost their categories when they were
+ * linked, so they are back in Review as uncategorized, and the link that was kept may not be the
+ * one that was meant.
+ */
+function migrationItem(
+  row: { id: string; at: string; action: string; entity: string; entity_id: string | null; before_json: string | null },
+  txs: TxRow[],
+  linked: Set<string>,
+  label: Map<string, string>,
+): ReviewItem {
+  const before = parseJson(row.before_json);
+  const dismiss = { action: "/review/dismiss", label: "Noted", fields: { kind: "migration", target_id: row.id } };
+  const when = row.at.slice(0, 10);
+  if (row.entity === "transfer") {
+    const line = (id: unknown) => txs.find((tx) => tx.id === id);
+    const describe = (tx: TxRow | undefined) =>
+      tx ? `${tx.posted_on} ${tx.payee || "No payee"} ${formatMoney(tx.amount_cents)} in ${label.get(tx.account_id) ?? "an account"}` : "a line that no longer exists";
+    const out = line(before.outflow_id);
+    const inn = line(before.inflow_id);
+    const forms: ReviewItem["forms"] = [];
+    if (out && inn && !linked.has(out.id) && !linked.has(inn.id)) {
+      forms.push({ action: "/review/link", label: "Link these two again", fields: { outflow_id: out.id, inflow_id: inn.id } });
+    }
+    forms.push(dismiss);
+    const why = row.action === "drop_duplicate" ? "A line can be in only one transfer now, and this was its second link" : "One of its lines no longer exists";
+    return {
+      kind: "migration",
+      title: "An upgrade removed a transfer link",
+      detail: `${why}. Removed on ${when}: ${describe(out)} and ${describe(inn)}. If these lines show up above as uncategorized, give them a category or link them again.`,
+      amountCents: out?.amount_cents ?? null,
+      targetId: row.id,
+      forms,
+    };
+  }
+  const what: Record<string, string> = {
+    monthly_assignment: `an assignment of ${formatMoney(Number(before.assigned_cents ?? 0))} in ${String(before.month ?? "a month")} for a category that no longer exists`,
+    opening_balance: `an opening balance of ${formatMoney(Number(before.available_cents ?? 0))} for a category that no longer exists`,
+    bill_occurrence: `a ${String(before.status ?? "")} occurrence on ${String(before.occurs_on ?? "a date")} of a bill that no longer exists`,
+  };
+  return {
+    kind: "migration",
+    title: "An upgrade removed a record",
+    detail: `Removed on ${when}: ${what[row.entity] ?? `a ${row.entity} row`}. A copy is in the audit log.`,
+    amountCents: null,
+    targetId: row.id,
+    forms: [dismiss],
+  };
 }
 
 export interface ProjectionView {

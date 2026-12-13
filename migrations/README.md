@@ -13,3 +13,11 @@ SQLite's usual way to change a table is to create a copy, copy the rows, `DROP T
 Parent tables today: `accounts`, `category_groups`, `categories`, `transactions`, `bills`. Change them only with `ALTER TABLE ... ADD COLUMN`, `RENAME COLUMN`, new indexes, or triggers (see `0006_integrity.sql`, which enforces their references with triggers for this reason).
 
 Leaf tables, which nothing references, can be rebuilt: `transfers`, `monthly_assignments`, `opening_balances`, `bill_occurrences`, `staged_bank`, and the log tables. Before rebuilding one, check that it is still a leaf: `grep -n REFERENCES migrations/*.sql`.
+
+## Rows a migration removes
+
+A migration that has to drop rows to apply a new rule copies each one into `audit_log` first, with actor `migration`, and a `before_json` copy of the row. Penny shows each of them once in Review until it is dismissed. See them with:
+
+```sql
+SELECT * FROM audit_log WHERE actor = 'migration';
+```
