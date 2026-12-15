@@ -183,10 +183,12 @@ export async function computeBudget(db: D1Database, month: string, today: string
   );
   const activityRows = await all<{ category_id: string; month: string; cents: number }>(
     db,
-    `SELECT category_id, substr(posted_on, 1, 7) AS month, SUM(amount_cents) AS cents
-     FROM transactions
-     WHERE category_id IS NOT NULL AND status IN ('pending', 'posted') AND posted_on >= ?
-     GROUP BY category_id, substr(posted_on, 1, 7)`,
+    `SELECT t.category_id, substr(t.posted_on, 1, 7) AS month, SUM(t.amount_cents) AS cents
+     FROM transactions t
+     JOIN accounts a ON a.id = t.account_id
+     WHERE t.category_id IS NOT NULL AND t.status IN ('pending', 'posted') AND t.posted_on >= ?
+       AND a.kind = 'on_budget'
+     GROUP BY t.category_id, substr(t.posted_on, 1, 7)`,
     meta?.cutover_on ?? "0000-01-01",
   );
   const views: CategoryView[] = categories.map((row) => {
@@ -279,6 +281,7 @@ export async function reviewItems(db: D1Database, today: string): Promise<Review
     linked.add(link.inflow_id);
   }
   const dismissedKey = new Set(dismissed.map((row) => `${row.kind}|${row.target_id}`));
+  const accountById = new Map(accounts.map((account) => [account.id, account]));
   const items: ReviewItem[] = [];
 
   for (const account of accounts) {
@@ -301,6 +304,9 @@ export async function reviewItems(db: D1Database, today: string): Promise<Review
     if (tx.source !== "bank" && tx.source !== "manual") continue;
     if (tx.status !== "pending" && tx.status !== "posted") continue;
     if (dismissedKey.has(`uncategorized|${tx.id}`)) continue;
+    // Tracking accounts do not use categories. A hidden account is out of the way until it is shown.
+    const account = accountById.get(tx.account_id);
+    if (!account || account.kind !== "on_budget" || account.hidden === 1) continue;
     const inflow = tx.amount_cents > 0;
     items.push({
       kind: "uncategorized",
