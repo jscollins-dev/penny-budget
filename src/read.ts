@@ -476,11 +476,11 @@ export async function reviewItems(db: D1Database, today: string): Promise<Review
     items.push(migrationItem(row, txs, linked, label));
   }
 
-  const failed = await first<{ id: string; error_code: string | null; started_at: string }>(
+  const failed = await first<{ id: string; error_code: string | null; started_at: string; ok: number }>(
     db,
-    "SELECT id, error_code, started_at FROM sync_runs WHERE simplefin_request = 1 AND ok = 0 ORDER BY started_at DESC LIMIT 1",
+    "SELECT id, error_code, started_at, ok FROM sync_runs WHERE simplefin_request = 1 AND finished_at IS NOT NULL ORDER BY started_at DESC LIMIT 1",
   );
-  if (failed && !dismissedKey.has(`sync|${failed.id}`)) {
+  if (failed && failed.ok === 0 && !dismissedKey.has(`sync|${failed.id}`)) {
     items.push({
       kind: "sync",
       title: "The last bank pull did not finish",

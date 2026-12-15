@@ -3,7 +3,7 @@ import { parseMoney, requireCents } from "./domain/cents";
 import { isCalendarMonth } from "./domain/dates";
 import { all, exec, first } from "./db";
 import type { AppEnv } from "./env";
-import { ERROR_TEXT, accountPage, accountsPage, billsPage, budgetPage, reviewPage, settingsPage, moneyInputValue } from "./html";
+import { ERROR_TEXT, accountPage, accountsPage, billsPage, budgetPage, settingsPage, transactionsPage, moneyInputValue } from "./html";
 import { rebuildForecast, runSimpleFinSync, sendTestAlert } from "./jobs";
 import { balances, computeBudget, projections, requestsSince, reviewItems, todayIn, type AccountRow } from "./read";
 import { loadSettings, saveSettings } from "./settings";
@@ -112,6 +112,72 @@ async function asset(request: Request, env: AppEnv, pathname: string): Promise<R
   }
   if (pathname === "/manifest.webmanifest") headers.set("content-type", "application/manifest+json");
   return new Response(response.body, { status: response.status, headers });
+}
+
+const TX_PAGE = 50;
+
+function transactionListPath(raw: string | null): string {
+  const params = new URLSearchParams();
+  const source = new URLSearchParams((raw ?? "").replace(/^\?/, ""));
+  const account = source.get("account") ?? "";
+  if (/^[A-Za-z0-9_-]{1,80}$/.test(account)) params.set("account", account);
+  if (source.get("needs") === "category") params.set("needs", "category");
+  const page = Number.parseInt(source.get("page") ?? "", 10);
+  if (page > 1 && page < 10_000) params.set("page", String(page));
+  const text = params.toString();
+  return text ? `/transactions?${text}` : "/transactions";
+}
+
+async function renderTransactions(env: AppEnv, url: URL, today: string, note: string | null, vapid: string | null) {
+  const accounts = await all<{ id: string; label: string }>(env.DB, "SELECT id, label FROM accounts WHERE hidden = 0 ORDER BY name");
+  const requested = url.searchParams.get("account") ?? "";
+  const accountId = accounts.some((account) => account.id === requested) ? requested : "";
+  const needsCategory = url.searchParams.get("needs") === "category";
+  const requestedPage = Number.parseInt(url.searchParams.get("page") ?? "1", 10);
+  const where = `FROM transactions t JOIN accounts a ON a.id = t.account_id
+    WHERE t.status != 'merged'
+      AND (? = '' OR t.account_id = ?)
+      AND (? = 0 OR (
+        t.category_id IS NULL AND a.kind = 'on_budget' AND a.hidden = 0
+        AND t.source IN ('bank', 'manual') AND t.status IN ('pending', 'posted')
+        AND NOT EXISTS (SELECT 1 FROM transfers x WHERE x.outflow_id = t.id OR x.inflow_id = t.id)
+      ))`;
+  const binds = [accountId, accountId, needsCategory ? 1 : 0] as const;
+  const counted = await first<{ n: number }>(env.DB, `SELECT COUNT(*) AS n ${where}`, ...binds);
+  const total = Number(counted?.n ?? 0);
+  const pageCount = Math.max(1, Math.ceil(total / TX_PAGE));
+  const page = Math.min(pageCount, Math.max(1, Number.isFinite(requestedPage) ? requestedPage : 1));
+  const rows = await all<{
+    id: string; date: string; payee: string; accountLabel: string; categoryId: string | null; amountCents: number; status: string;
+  }>(
+    env.DB,
+    `SELECT t.id, t.posted_on AS date, t.payee, a.label AS accountLabel, t.category_id AS categoryId, t.amount_cents AS amountCents, t.status ${where}
+     ORDER BY t.posted_on DESC, t.created_at DESC LIMIT ? OFFSET ?`,
+    ...binds,
+    TX_PAGE,
+    (page - 1) * TX_PAGE,
+  );
+  const categories = await all<{ id: string; name: string }>(env.DB, "SELECT id, name FROM categories WHERE hidden = 0 ORDER BY name");
+  const attention = (await reviewItems(env.DB, today)).filter((item) => item.kind !== "uncategorized");
+  const params = new URLSearchParams();
+  if (accountId) params.set("account", accountId);
+  if (needsCategory) params.set("needs", "category");
+  if (page > 1) params.set("page", String(page));
+  const text = params.toString();
+  return transactionsPage({
+    rows,
+    accounts,
+    categories,
+    attention,
+    accountId,
+    needsCategory,
+    page,
+    pageCount,
+    total,
+    returnQuery: text ? `?${text}` : "",
+    notice: note,
+    vapid,
+  });
 }
 
 async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Promise<Response> {
@@ -257,8 +323,12 @@ async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Pro
     const id = decodeURIComponent(categoryPost[1]);
     const tx = await first<{ account_id: string }>(env.DB, "SELECT account_id FROM transactions WHERE id = ?", id);
     const result = await categorize(env.DB, actor.id, id, form.get("category_id") || null);
-    const back = form.get("next") === "review" ? "/review" : `/accounts/${tx?.account_id ?? ""}`;
-    return redirect(`${back}${result.ok ? "" : "?error=not_found"}`);
+    const next = form.get("next");
+    const back = next === "review" || next === "transactions"
+      ? transactionListPath(form.get("return"))
+      : `/accounts/${tx?.account_id ?? ""}`;
+    const joiner = back.includes("?") ? "&" : "?";
+    return redirect(`${back}${result.ok ? "" : `${joiner}error=not_found`}`);
   }
   const editPost = path.match(/^\/transactions\/([^/]+)\/edit$/);
   if (request.method === "POST" && editPost) {
@@ -345,51 +415,51 @@ async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Pro
     const result = await skipOccurrence(env.DB, actor.id, decodeURIComponent(skip[1]));
     return redirect(result.ok ? "/bills" : "/bills?error=not_found");
   }
-  if (request.method === "GET" && path === "/review") {
-    const categories = await all<{ id: string; name: string }>(env.DB, "SELECT id, name FROM categories WHERE hidden = 0 ORDER BY name");
-    return html(reviewPage({ items: await reviewItems(env.DB, today), categories, notice: note, vapid }));
+  if (request.method === "GET" && path === "/review") return redirect(`/transactions${url.search}`);
+  if (request.method === "GET" && path === "/transactions") {
+    return html(await renderTransactions(env, url, today, note, vapid));
   }
   if (request.method === "POST" && path === "/review/match") {
     const denied = mustWrite(actor);
     if (denied) return denied;
     const form = await fields(request);
     const result = await matchStaged(env.DB, actor.id, form.get("manual_id") ?? "", form.get("simplefin_id") ?? "");
-    return redirect(result.ok ? "/review" : `/review?error=${result.error}`);
+    return redirect(result.ok ? "/transactions" : `/transactions?error=${result.error}`);
   }
   if (request.method === "POST" && path === "/review/keep") {
     const denied = mustWrite(actor);
     if (denied) return denied;
     const form = await fields(request);
     const result = await keepBoth(env.DB, actor.id, form.get("manual_id") ?? "", form.get("simplefin_id") ?? "");
-    return redirect(result.ok ? "/review" : `/review?error=${result.error}`);
+    return redirect(result.ok ? "/transactions" : `/transactions?error=${result.error}`);
   }
   if (request.method === "POST" && path === "/review/account") {
     const denied = mustWrite(actor);
     if (denied) return denied;
     const form = await fields(request);
     const result = await decideNewAccount(env.DB, actor.id, form.get("account_id") ?? "", form.get("kind") ?? "");
-    return redirect(result.ok ? "/review" : `/review?error=${result.error}`);
+    return redirect(result.ok ? "/transactions" : `/transactions?error=${result.error}`);
   }
   if (request.method === "POST" && path === "/review/link") {
     const denied = mustWrite(actor);
     if (denied) return denied;
     const form = await fields(request);
     const result = await linkTransfer(env.DB, actor.id, form.get("outflow_id") ?? "", form.get("inflow_id") ?? "", form.get("category_id") || null);
-    return redirect(result.ok ? "/review" : `/review?error=${result.error}`);
+    return redirect(result.ok ? "/transactions" : `/transactions?error=${result.error}`);
   }
   if (request.method === "POST" && path === "/review/bill-paid") {
     const denied = mustWrite(actor);
     if (denied) return denied;
     const form = await fields(request);
     const result = await markBillPaid(env.DB, actor.id, form.get("occurrence_id") ?? "", form.get("transaction_id") ?? "", today);
-    return redirect(result.ok ? "/review" : `/review?error=${result.error}`);
+    return redirect(result.ok ? "/transactions" : `/transactions?error=${result.error}`);
   }
   if (request.method === "POST" && path === "/review/dismiss") {
     const denied = mustWrite(actor);
     if (denied) return denied;
     const form = await fields(request);
     await dismissReview(env.DB, actor.id, form.get("kind") ?? "", form.get("target_id") ?? "");
-    return redirect("/review");
+    return redirect("/transactions");
   }
   if (request.method === "GET" && path === "/settings") {
     return html(await renderSettings(env, settings, note, vapid, null));
