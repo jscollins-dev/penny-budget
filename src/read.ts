@@ -492,6 +492,11 @@ export async function reviewItems(db: D1Database, today: string): Promise<Review
   return items;
 }
 
+/** Review rows other than uncategorized lines. The Budget banner and Transactions use this same list. */
+export function needsAttention(items: ReviewItem[]): ReviewItem[] {
+  return items.filter((item) => item.kind !== "uncategorized");
+}
+
 function parseJson(text: string | null): Record<string, unknown> {
   try {
     const value = text ? JSON.parse(text) : null;

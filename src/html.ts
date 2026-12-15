@@ -81,7 +81,7 @@ function notice(text: string | null): string {
 
 export function budgetPage(input: {
   budget: BudgetModel;
-  waiting: boolean;
+  attentionCount: number;
   notice: string | null;
   fromId: string;
   toId: string;
@@ -138,7 +138,7 @@ export function budgetPage(input: {
         </nav>
       </div>
     </section>
-    ${input.waiting ? `<p class="note"><a href="/transactions">Something needs attention.</a></p>` : ""}
+    ${input.attentionCount > 0 ? `<p class="note"><a href="/transactions">Needs attention (${input.attentionCount})</a></p>` : ""}
     ${empty}
     ${groups}
     ${input.budget.editable && options ? `<section class="section card" style="padding:1rem">
@@ -292,7 +292,7 @@ export function billsPage(input: {
   }[];
   accounts: { id: string; label: string }[];
   categories: { id: string; name: string }[];
-  alerts: { id: string; body: string }[];
+  alerts: { id: string; kind: string; body: string; created_at: string }[];
   showDays: number;
   notice: string | null;
   timeZone: string;
@@ -309,7 +309,22 @@ export function billsPage(input: {
       : "";
     return `<section class="section"><h2>${esc(view.label)}</h2><p class="quiet">As of ${esc(formatAsOf(view.asOf, input.timeZone))} · starting ${esc(formatMoney(view.startCents))}</p>${callout}<div class="strip">${days}</div></section>`;
   }).join("");
-  const alerts = input.alerts.map((alert) => `<li><form method="post" action="/alerts/${esc(alert.id)}/resolve" class="inline"><span>${esc(alert.body)}</span><button class="ghost tiny" type="submit">Resolve</button></form></li>`).join("");
+  const grouped = new Map<string, { kind: string; body: string; count: number; latest: string }>();
+  for (const alert of input.alerts) {
+    const key = `${alert.kind}\n${alert.body}`;
+    const current = grouped.get(key);
+    if (!current) grouped.set(key, { kind: alert.kind, body: alert.body, count: 1, latest: alert.created_at });
+    else {
+      current.count += 1;
+      if (alert.created_at > current.latest) current.latest = alert.created_at;
+    }
+  }
+  const alerts = [...grouped.values()].map((alert) => `<li><form method="post" action="/alerts/resolve" class="inline">
+      <input type="hidden" name="kind" value="${esc(alert.kind)}">
+      <input type="hidden" name="body" value="${esc(alert.body)}">
+      <span>${esc(alert.body)}${alert.count > 1 ? ` · ${alert.count} times` : ""} · ${esc(formatAsOf(alert.latest, input.timeZone))}</span>
+      <button class="ghost tiny" type="submit">Resolve</button>
+    </form></li>`).join("");
   const accountOptions = input.accounts.map((account) => `<option value="${esc(account.id)}">${esc(account.label)}</option>`).join("");
   const categoryOptions = input.categories.map((cat) => `<option value="${esc(cat.id)}">${esc(cat.name)}</option>`).join("");
   const table = input.bills.map((bill) => `<tr>
@@ -324,9 +339,8 @@ export function billsPage(input: {
     ${strips || `<p class="note">Nothing needs you. Add a bill and it will show up on the account that pays it.</p>`}
     <h2 class="section">Bills</h2>
     ${table ? `<div class="table-wrap"><table class="sheet stack"><thead><tr><th>Name</th><th class="num">Amount</th><th>Account</th><th>Schedule</th><th>Date</th><th>Payee</th></tr></thead><tbody>${table}</tbody></table></div>` : ""}
-    <form method="post" action="/bills" class="card section" style="padding:1rem">
+    <form method="post" action="/bills" class="bill-form panel section">
       <h2>Add a bill or deposit</h2>
-      <div class="inline">
         <label>Name <input name="name" required></label>
         <label>Amount <input name="amount" inputmode="decimal" required></label>
         <label>Direction <select name="direction"><option value="outflow">Bill</option><option value="income">Income</option></select></label>
@@ -340,8 +354,7 @@ export function billsPage(input: {
         <label>Date <select name="date_certainty"><option value="confirmed">Confirmed</option><option value="about">About</option></select></label>
         <label>Flex days <input name="flex_days" value="2"></label>
         <label>Payee contains <input name="payee_pattern" placeholder="city power"></label>
-        <button type="submit">Add bill</button>
-      </div>
+        <div class="full"><button type="submit">Add bill</button></div>
     </form>`;
   return shell("Bills", "bills", body, input.vapid);
 }
@@ -456,7 +469,7 @@ export function settingsPage(input: {
   notice: string | null;
   vapid: string | null;
 }): string {
-  const runs = input.runs.map((run) => `<tr><td>${esc(run.started)}</td><td>${run.ok ? "ok" : esc(run.code || "error")}</td><td>${run.seen}</td><td>${run.created}</td><td>${run.counted ? "yes" : ""}</td></tr>`).join("");
+  const runs = input.runs.map((run) => `<tr><td>${esc(formatAsOf(run.started, input.timezone))}</td><td>${run.ok ? "ok" : esc(run.code || "error")}</td><td>${run.seen}</td><td>${run.created}</td><td>${run.counted ? "yes" : ""}</td></tr>`).join("");
   const tokens = input.tokens.map((token) => `<tr><td>${esc(token.name)}</td><td>${esc(token.role)}</td><td>${esc(token.created)}</td><td>${esc(token.lastUsed)}</td>
       <td><form method="post" action="/tokens/${esc(token.id)}/delete"><button class="ghost" type="submit">Remove</button></form></td></tr>`).join("");
   const devices = input.devices.map((device) => `<li>${esc(device.label || "This device")} · ${esc(device.created)}
@@ -526,7 +539,7 @@ export function settingsPage(input: {
       ${tokens ? `<table><thead><tr><th>Name</th><th>Role</th><th>Created</th><th>Last used</th><th></th></tr></thead><tbody>${tokens}</tbody></table>` : ""}
     </section>
     <section class="section">
-      <p><a class="button" href="/api/export">Download backup</a></p>
+      <form method="get" action="/api/export"><button type="submit">Download backup</button></form>
     </section>`;
   return shell("Settings", "settings", body, input.vapid);
 }

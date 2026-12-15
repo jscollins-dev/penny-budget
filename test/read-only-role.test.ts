@@ -36,6 +36,7 @@ const FORM_ROUTES: Route[] = [
   { method: "POST", path: "/tokens/TOKEN_ID/delete" },
   { method: "POST", path: "/push/sub/delete" },
   { method: "POST", path: "/alerts/test" },
+  { method: "POST", path: "/alerts/resolve", body: { kind: "stale_data", body: "Two pulls in a row failed." } },
   { method: "POST", path: "/alerts/alert/resolve" },
 ];
 

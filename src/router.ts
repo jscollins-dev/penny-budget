@@ -5,7 +5,7 @@ import { all, exec, first } from "./db";
 import type { AppEnv } from "./env";
 import { ERROR_TEXT, accountPage, accountsPage, billsPage, budgetPage, settingsPage, transactionsPage, moneyInputValue } from "./html";
 import { rebuildForecast, runSimpleFinSync, sendTestAlert } from "./jobs";
-import { balances, computeBudget, projections, requestsSince, reviewItems, todayIn, type AccountRow } from "./read";
+import { balances, computeBudget, needsAttention, projections, requestsSince, reviewItems, todayIn, type AccountRow } from "./read";
 import { loadSettings, saveSettings } from "./settings";
 import {
   adjustBalance,
@@ -29,6 +29,7 @@ import {
   matchStaged,
   moveMoney,
   resolveAlert,
+  resolveAlertGroup,
   saveSubscription,
   setAssignment,
   skipOccurrence,
@@ -158,7 +159,7 @@ async function renderTransactions(env: AppEnv, url: URL, today: string, note: st
     (page - 1) * TX_PAGE,
   );
   const categories = await all<{ id: string; name: string }>(env.DB, "SELECT id, name FROM categories WHERE hidden = 0 ORDER BY name");
-  const attention = (await reviewItems(env.DB, today)).filter((item) => item.kind !== "uncategorized");
+  const attention = needsAttention(await reviewItems(env.DB, today));
   const params = new URLSearchParams();
   if (accountId) params.set("account", accountId);
   if (needsCategory) params.set("needs", "category");
@@ -191,10 +192,10 @@ async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Pro
     const month = url.searchParams.get("month") || today.slice(0, 7);
     if (!isCalendarMonth(month)) return redirect("/?error=bad_date");
     const budget = await computeBudget(env.DB, month, today);
-    const waiting = (await reviewItems(env.DB, today)).length > 0;
+    const attentionCount = needsAttention(await reviewItems(env.DB, today)).length;
     return html(budgetPage({
       budget,
-      waiting,
+      attentionCount,
       notice: note,
       fromId: url.searchParams.get("from") ?? "",
       toId: url.searchParams.get("to") ?? "",
@@ -382,9 +383,9 @@ async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Pro
     const bills = await billRows(env.DB);
     const accounts = await all<{ id: string; label: string }>(env.DB, "SELECT id, label FROM accounts WHERE hidden = 0 ORDER BY name");
     const categories = await all<{ id: string; name: string }>(env.DB, "SELECT id, name FROM categories WHERE hidden = 0 ORDER BY name");
-    const alerts = await all<{ id: string; body: string }>(
+    const alerts = await all<{ id: string; kind: string; body: string; created_at: string }>(
       env.DB,
-      "SELECT id, body FROM alerts WHERE resolved_at IS NULL ORDER BY created_at DESC LIMIT 5",
+      "SELECT id, kind, body, created_at FROM alerts WHERE resolved_at IS NULL ORDER BY created_at DESC",
     );
     return html(billsPage({
       views: views.map((view) => ({ ...view, days: view.days.slice(0, showDays) })),
@@ -520,6 +521,13 @@ async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Pro
     await sendTestAlert(env);
     return redirect("/settings");
   }
+  if (request.method === "POST" && path === "/alerts/resolve") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const form = await fields(request);
+    await resolveAlertGroup(env.DB, actor.id, form.get("kind") ?? "", form.get("body") ?? "");
+    return redirect("/bills");
+  }
   const resolve = path.match(/^\/alerts\/([^/]+)\/resolve$/);
   if (request.method === "POST" && resolve) {
     const denied = mustWrite(actor);
@@ -529,7 +537,7 @@ async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Pro
   }
   return html(budgetPage({
     budget: await computeBudget(env.DB, today.slice(0, 7), today),
-    waiting: false,
+    attentionCount: 0,
     notice: "That page is not here.",
     fromId: "",
     toId: "",
@@ -888,7 +896,7 @@ async function renderAccount(env: AppEnv, id: string, note: string | null, timeZ
   const settings = await loadSettings(env.DB);
   const info = await balances(env.DB, settings);
   const account = info.accounts.find((row) => row.id === id);
-  if (!account) return budgetPage({ budget: await computeBudget(env.DB, todayIn(settings.timezone).slice(0, 7), todayIn(settings.timezone)), waiting: false, notice: "That account is not here.", fromId: "", toId: "", timeZone, vapid });
+  if (!account) return budgetPage({ budget: await computeBudget(env.DB, todayIn(settings.timezone).slice(0, 7), todayIn(settings.timezone)), attentionCount: 0, notice: "That account is not here.", fromId: "", toId: "", timeZone, vapid });
   const transactions = await all<{ id: string; posted_on: string; payee: string; memo: string; amount_cents: number; status: string; category_id: string | null; source: string }>(
     env.DB,
     "SELECT id, posted_on, payee, memo, amount_cents, status, category_id, source FROM transactions WHERE account_id = ? AND status != 'merged' ORDER BY posted_on DESC, created_at DESC LIMIT 200",
