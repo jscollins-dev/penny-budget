@@ -66,12 +66,14 @@ function shell(title: string, active: string, body: string, vapid: string | null
   <a class="skip" href="#main">Skip to content</a>
   <div class="app">
     <nav id="site-nav" aria-label="Pages">
+      <div class="nav-inner">
       <a class="brand" href="/">Penny</a>
       ${link("/", "budget", "Budget")}
       ${link("/transactions", "transactions", "Transactions")}
       ${link("/bills", "bills", "Bills")}
       ${link("/accounts", "accounts", "Accounts")}
       ${link("/settings", "settings", "Settings")}
+      </div>
     </nav>
     <div class="content">
       <main id="main">${body}</main>
@@ -129,9 +131,9 @@ export function budgetPage(input: {
               <input type="hidden" name="to_id" value="${esc(cat.id)}">
               <input type="hidden" name="from_id" value="${esc(source.id)}">
               <input type="hidden" name="amount" value="${esc(moneyInput(-cat.availableCents))}">
-              <button class="chip-button" type="submit">Cover ${esc(formatMoney(-cat.availableCents))} from ${esc(source.name)}</button>
+              <button class="chip-button" type="submit">Cover ${esc(formatMoney(-cat.availableCents))}<span class="from-long">from ${esc(source.name)}</span></button>
             </form>` : ""}
-            <a class="quiet-link" href="/?month=${esc(month)}&amp;move=1&amp;to=${esc(cat.id)}&amp;amount=${esc(moneyInput(-cat.availableCents))}" data-open="move-dialog" data-to="${esc(cat.id)}" data-amount="${esc(moneyInput(-cat.availableCents))}">${source ? "Other…" : "Cover from…"}</a>
+            <a class="quiet-link" href="/?month=${esc(month)}&amp;move=1&amp;to=${esc(cat.id)}&amp;amount=${esc(moneyInput(-cat.availableCents))}" data-open="move-dialog" data-to="${esc(cat.id)}" data-amount="${esc(moneyInput(-cat.availableCents))}" aria-label="Cover from another category">${source ? "Other…" : "Cover from…"}</a>
           </div>`
         : "";
       return `<div class="brow${over ? " over" : ""}" role="row">
@@ -497,7 +499,7 @@ export function transactionsPage(input: {
   const rows = input.rows.map((tx) => `<tr class="${tx.categoryId ? "" : "uncat"}">
       <td class="pick" data-label=""><input type="checkbox" name="id" value="${esc(tx.id)}" form="bulk" aria-label="Select ${esc(tx.payee || "transaction")}"></td>
       <td class="date" data-label="Date">${esc(shortDate(tx.date))}</td>
-      <td class="payee" data-label="Payee">${esc(tx.payee || "No payee")}${tx.status === "pending" ? ` <span class="pill pending">Pending</span>` : ""}<div class="quiet acct">${esc(tx.accountLabel)}</div></td>
+      <td class="payee" data-label="Payee">${esc(tx.payee || "No payee")}${tx.status === "pending" ? ` <span class="pill pending">Pending</span>` : ""}<div class="quiet acct"><span class="d">${esc(shortDate(tx.date))} · </span>${esc(tx.accountLabel)}</div></td>
       <td class="cat" data-label="Category">
         <form method="post" action="/transactions/${esc(tx.id)}/category" class="cat-form" data-inline>
           <input type="hidden" name="next" value="transactions">

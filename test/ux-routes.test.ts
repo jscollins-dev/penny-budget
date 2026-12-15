@@ -89,7 +89,8 @@ describe("budget inline assign and cover", () => {
     expect(page).toContain("Overspent");
     expect(page).toContain('action="/budget/cover"');
     expect(page).toContain('name="amount" value="120.00"');
-    expect(page).toContain("Cover $120.00 from Rent");
+    expect(page).toContain("Cover $120.00");
+    expect(page).toContain(">from Rent</span>");
     await formPost(env, "/budget/assign", { category_id: "rent", month: MONTH, assigned: "5000.00" });
     expect(await get(env, `/?month=${MONTH}`)).toContain("more than the cash you have");
   });

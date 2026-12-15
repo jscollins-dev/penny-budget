@@ -177,3 +177,22 @@ INSERT INTO transactions (id, account_id, posted_on, amount_cents, payee, memo, 
   ('t-o9', 'a-every', '2026-10-21', -4830, 'Earlier spend 10', '', 'c-gas', 'posted', 'bank', 'demo-o9', '2026-10-21T00:00:00Z', '2026-10-21T00:00:00Z'),
   ('t-o10', 'a-every', '2026-10-23', -5200, 'Earlier spend 11', '', 'c-fun', 'posted', 'bank', 'demo-o10', '2026-10-23T00:00:00Z', '2026-10-23T00:00:00Z'),
   ('t-o11', 'a-every', '2026-10-25', -5570, 'Earlier spend 12', '', 'c-house', 'posted', 'bank', 'demo-o11', '2026-10-25T00:00:00Z', '2026-10-25T00:00:00Z');
+
+-- Upcoming bills. Penny stores one row per bill per due date (bill_occurrences) and only writes
+-- them when a sync, a settings save or a new bill rebuilds the forecast, so a seed that adds bills
+-- must add their occurrences too. Household Checking is meant to dip below its cushion on Dec 18,
+-- two days before the paycheck lands, so the Bills page shows its "Lowest" marker and call-out.
+INSERT INTO bills (id, name, amount_cents, amount_rule, schedule_kind, schedule_day, schedule_month, schedule_date, direction, account_id, autopay, payee_pattern, category_id, date_certainty, flex_days, active, created_at) VALUES
+  ('b-car', 'Car insurance', 25000, 'fixed', 'monthly', 18, NULL, NULL, 'outflow', 'a-house', 1, 'shield insurance', 'c-ins', 'confirmed', 2, 1, '2026-12-01T00:00:00Z');
+
+INSERT INTO bill_occurrences (id, bill_id, nominal_on, amount_cents, status) VALUES
+  ('o-power-1', 'b-power', '2026-12-14', 9500, 'expected'),
+  ('o-water-1', 'b-water', '2026-12-15', 41000, 'expected'),
+  ('o-phone-1', 'b-phone', '2026-12-16', 4500, 'expected'),
+  ('o-car-1', 'b-car', '2026-12-18', 25000, 'expected'),
+  ('o-pay-1', 'b-pay', '2026-12-20', 150000, 'expected'),
+  ('o-power-2', 'b-power', '2027-01-14', 9500, 'expected'),
+  ('o-water-2', 'b-water', '2027-01-15', 41000, 'expected'),
+  ('o-phone-2', 'b-phone', '2027-01-16', 4500, 'expected'),
+  ('o-car-2', 'b-car', '2027-01-18', 25000, 'expected'),
+  ('o-pay-2', 'b-pay', '2027-01-20', 150000, 'expected');
