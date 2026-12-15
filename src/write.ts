@@ -1,11 +1,12 @@
 import { all, first, nid, nowIso, runBatch, stmt } from "./db";
 import { requireCents } from "./domain/cents";
 import { isCalendarDate, isCalendarMonth } from "./domain/dates";
+import { matchTransactions, type MatchPenny, type MatchYnab } from "./domain/ynab-match";
 import { isEditableMonth } from "./domain/money";
 import { computeBudget } from "./read";
 import { loadSettings } from "./settings";
 
-export type Op = { ok: true } | { ok: false; error: string };
+export type Op = { ok: true; summary?: YnabImportSummary } | { ok: false; error: string };
 
 /**
  * Every function here runs its validation reads first, then sends all of its
@@ -836,19 +837,34 @@ export interface ImportAccount {
   owner_name?: string;
   kind: "on_budget" | "tracking";
   balance_cents: number;
+  ynab_id?: string;
+}
+export interface ImportCategory {
+  name: string;
+  sort_order?: number;
+  hidden?: boolean;
+  target_note?: string;
+  available_cents: number;
+  assigned_cents: number;
+  ynab_id?: string;
 }
 export interface ImportGroup {
   name: string;
   sort_order?: number;
   hidden?: boolean;
-  categories: {
-    name: string;
-    sort_order?: number;
-    hidden?: boolean;
-    target_note?: string;
-    available_cents: number;
-    assigned_cents: number;
-  }[];
+  ynab_id?: string;
+  categories: ImportCategory[];
+}
+
+export interface ImportTransaction {
+  penny_account_id: string;
+  ynab_id: string;
+  date: string;
+  amount_cents: number;
+  payee?: string;
+  memo?: string;
+  category_ynab_id?: string | null;
+  split?: boolean;
 }
 
 export interface ImportPayload {
@@ -856,6 +872,26 @@ export interface ImportPayload {
   month: string;
   accounts: ImportAccount[];
   groups: ImportGroup[];
+  transactions?: ImportTransaction[];
+  dry_run?: boolean;
+}
+
+export interface YnabImportSummary {
+  groups_created: number;
+  groups_updated: number;
+  categories_created: number;
+  categories_updated: number;
+  accounts_created: number;
+  accounts_existing: number;
+  matched: number;
+  ambiguous: number;
+  unmatched: number;
+  splits: number;
+  sample: {
+    matched: { penny_id: string; date: string; payee: string; amount_cents: number; category: string }[];
+    ambiguous: { date: string; payee: string; amount_cents: number; penny_ids: string[] }[];
+    unmatched: { date: string; payee: string; amount_cents: number; reason: string }[];
+  };
 }
 
 const IMPORT_NAME_MAX = 200;
@@ -863,6 +899,12 @@ const IMPORT_NOTE_MAX = 2_000;
 const IMPORT_MAX_ACCOUNTS = 500;
 const IMPORT_MAX_GROUPS = 500;
 const IMPORT_MAX_CATEGORIES = 2_000;
+const IMPORT_MAX_TRANSACTIONS = 5_000;
+const SAMPLE = 8;
+
+function optionalId(value: unknown): boolean {
+  return value === undefined || value === null || (typeof value === "string" && value.length > 0 && value.length <= 80);
+}
 
 function isRecord(value: unknown): value is Record<string, unknown> {
   return typeof value === "object" && value !== null && !Array.isArray(value);
@@ -894,17 +936,29 @@ export function validateImport(input: unknown): string | null {
   for (const account of input.accounts) {
     if (!isRecord(account) || !nameOk(account.name)) return "bad_import";
     if (!optionalText(account.label, IMPORT_NAME_MAX) || !optionalText(account.owner_name, IMPORT_NAME_MAX)) return "bad_import";
+    if (!optionalId(account.ynab_id)) return "bad_import";
     if (account.kind !== "on_budget" && account.kind !== "tracking") return "bad_import";
     if (!requireCents(account.balance_cents)) return "bad_amount";
   }
+  if (input.dry_run !== undefined && typeof input.dry_run !== "boolean") return "bad_import";
+  if (input.transactions !== undefined) {
+    if (!Array.isArray(input.transactions) || input.transactions.length > IMPORT_MAX_TRANSACTIONS) return "bad_import";
+    for (const tx of input.transactions) {
+      if (!isRecord(tx) || !optionalId(tx.penny_account_id) || !tx.penny_account_id || !optionalId(tx.ynab_id) || !tx.ynab_id) return "bad_import";
+      if (!dateOk(tx.date) || !requireCents(tx.amount_cents)) return tx.date && !dateOk(tx.date) ? "bad_date" : !requireCents(tx.amount_cents) ? "bad_amount" : "bad_import";
+      if (!optionalText(tx.payee, IMPORT_NAME_MAX) || !optionalText(tx.memo, IMPORT_NOTE_MAX)) return "bad_import";
+      if (!optionalId(tx.category_ynab_id)) return "bad_import";
+      if (tx.split !== undefined && typeof tx.split !== "boolean") return "bad_import";
+    }
+  }
   let categoryCount = 0;
   for (const group of input.groups) {
-    if (!isRecord(group) || !nameOk(group.name) || !optionalOrder(group.sort_order) || !optionalBool(group.hidden)) return "bad_import";
+    if (!isRecord(group) || !nameOk(group.name) || !optionalOrder(group.sort_order) || !optionalBool(group.hidden) || !optionalId(group.ynab_id)) return "bad_import";
     if (!Array.isArray(group.categories)) return "bad_import";
     categoryCount += group.categories.length;
     if (categoryCount > IMPORT_MAX_CATEGORIES) return "bad_import";
     for (const category of group.categories) {
-      if (!isRecord(category) || !nameOk(category.name) || !optionalOrder(category.sort_order) || !optionalBool(category.hidden)) {
+      if (!isRecord(category) || !nameOk(category.name) || !optionalOrder(category.sort_order) || !optionalBool(category.hidden) || !optionalId(category.ynab_id)) {
         return "bad_import";
       }
       if (!optionalText(category.target_note, IMPORT_NOTE_MAX)) return "bad_import";
@@ -914,64 +968,157 @@ export function validateImport(input: unknown): string | null {
   return null;
 }
 
+function emptySummary(): YnabImportSummary {
+  return {
+    groups_created: 0,
+    groups_updated: 0,
+    categories_created: 0,
+    categories_updated: 0,
+    accounts_created: 0,
+    accounts_existing: 0,
+    matched: 0,
+    ambiguous: 0,
+    unmatched: 0,
+    splits: 0,
+    sample: { matched: [], ambiguous: [], unmatched: [] },
+  };
+}
+
 export async function importYnab(db: D1Database, actor: string, input: ImportPayload): Promise<Op> {
   const invalid = validateImport(input);
   if (invalid) return { ok: false, error: invalid };
-  const existing = await first<{ n: number }>(db, "SELECT COUNT(*) AS n FROM categories");
-  if ((existing?.n ?? 0) > 0) return { ok: false, error: "already_imported" };
   const stamp = nowIso();
+  const summary = emptySummary();
   const statements: D1PreparedStatement[] = [];
-  let groupOrder = 0;
+  const groups = await all<{ id: string; name: string; ynab_id: string | null }>(db, "SELECT id, name, ynab_id FROM category_groups");
+  const categories = await all<{ id: string; group_id: string; name: string; ynab_id: string | null }>(
+    db,
+    "SELECT id, group_id, name, ynab_id FROM categories",
+  );
+  const accounts = await all<{ id: string; name: string; label: string; ynab_id: string | null }>(
+    db,
+    "SELECT id, name, label, ynab_id FROM accounts",
+  );
+  const categoryIdByYnab = new Map<string, string>();
+  const categoryNameById = new Map<string, string>();
+  let groupOrder = groups.length;
   for (const group of input.groups) {
-    const groupId = nid();
-    statements.push(
-      stmt(
-        db,
-        "INSERT INTO category_groups (id, name, sort_order, hidden) VALUES (?, ?, ?, ?)",
-        groupId,
-        group.name.trim(),
-        group.sort_order || ++groupOrder,
-        group.hidden ? 1 : 0,
-      ),
-    );
+    const byId = group.ynab_id ? groups.find((row) => row.ynab_id === group.ynab_id) : undefined;
+    const byName = groups.find((row) => row.name === group.name.trim() && !row.ynab_id);
+    const existing = byId ?? byName;
+    const groupId = existing?.id ?? nid();
+    if (existing) {
+      summary.groups_updated += 1;
+      existing.ynab_id = group.ynab_id ?? existing.ynab_id;
+      const sort = group.sort_order && group.sort_order > 0 ? group.sort_order : groups.findIndex((row) => row.id === existing.id) + 1;
+      if (!input.dry_run) {
+        statements.push(
+          stmt(
+            db,
+            "UPDATE category_groups SET name = ?, sort_order = ?, hidden = ?, ynab_id = ? WHERE id = ?",
+            group.name.trim(),
+            sort,
+            group.hidden ? 1 : 0,
+            group.ynab_id ?? existing.ynab_id,
+            groupId,
+          ),
+        );
+      }
+    } else {
+      summary.groups_created += 1;
+      groups.push({ id: groupId, name: group.name.trim(), ynab_id: group.ynab_id ?? null });
+      if (!input.dry_run) {
+        statements.push(
+          stmt(
+            db,
+            "INSERT INTO category_groups (id, name, sort_order, hidden, ynab_id) VALUES (?, ?, ?, ?, ?)",
+            groupId,
+            group.name.trim(),
+            group.sort_order || ++groupOrder,
+            group.hidden ? 1 : 0,
+            group.ynab_id ?? null,
+          ),
+        );
+      }
+    }
     for (const category of group.categories) {
-      const categoryId = nid();
-      statements.push(
-        stmt(
-          db,
-          "INSERT INTO categories (id, group_id, name, sort_order, hidden, target_note, created_at) VALUES (?, ?, ?, ?, ?, ?, ?)",
-          categoryId,
-          groupId,
-          category.name.trim(),
-          category.sort_order ?? 0,
-          category.hidden ? 1 : 0,
-          category.target_note ?? "",
-          stamp,
-        ),
-        stmt(
-          db,
-          "INSERT INTO opening_balances (category_id, available_cents, imported_assigned_cents) VALUES (?, ?, ?)",
-          categoryId,
-          category.available_cents,
-          category.assigned_cents,
-        ),
-        stmt(
-          db,
-          "INSERT INTO monthly_assignments (category_id, month, assigned_cents) VALUES (?, ?, ?)",
-          categoryId,
-          input.month,
-          category.assigned_cents,
-        ),
-      );
+      const catById = category.ynab_id ? categories.find((row) => row.ynab_id === category.ynab_id) : undefined;
+      const catByName = categories.find((row) => row.group_id === groupId && row.name === category.name.trim() && !row.ynab_id);
+      const current = catById ?? catByName;
+      const categoryId = current?.id ?? nid();
+      if (category.ynab_id) categoryIdByYnab.set(category.ynab_id, categoryId);
+      if (current && category.ynab_id) current.ynab_id = category.ynab_id;
+      categoryNameById.set(categoryId, category.name.trim());
+      if (current) {
+        summary.categories_updated += 1;
+        if (!input.dry_run) {
+          statements.push(
+            stmt(
+              db,
+              "UPDATE categories SET group_id = ?, name = ?, sort_order = ?, hidden = ?, target_note = ?, ynab_id = ? WHERE id = ?",
+              groupId,
+              category.name.trim(),
+              category.sort_order ?? 0,
+              category.hidden ? 1 : 0,
+              category.target_note ?? "",
+              category.ynab_id ?? current.ynab_id,
+              categoryId,
+            ),
+          );
+        }
+      } else {
+        summary.categories_created += 1;
+        categories.push({ id: categoryId, group_id: groupId, name: category.name.trim(), ynab_id: category.ynab_id ?? null });
+        if (!input.dry_run) {
+          statements.push(
+            stmt(
+              db,
+              "INSERT INTO categories (id, group_id, name, sort_order, hidden, target_note, created_at, ynab_id) VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
+              categoryId,
+              groupId,
+              category.name.trim(),
+              category.sort_order ?? 0,
+              category.hidden ? 1 : 0,
+              category.target_note ?? "",
+              stamp,
+              category.ynab_id ?? null,
+            ),
+          );
+        }
+      }
+      if (!input.dry_run) {
+        statements.push(
+          stmt(
+            db,
+            `INSERT INTO opening_balances (category_id, available_cents, imported_assigned_cents) VALUES (?, ?, ?)
+             ON CONFLICT(category_id) DO UPDATE SET available_cents = excluded.available_cents, imported_assigned_cents = excluded.imported_assigned_cents`,
+            categoryId,
+            category.available_cents,
+            category.assigned_cents,
+          ),
+          assignStmt(db, categoryId, input.month, category.assigned_cents),
+        );
+      }
     }
   }
+
   for (const account of input.accounts) {
+    const existing = account.ynab_id
+      ? accounts.find((row) => row.ynab_id === account.ynab_id)
+      : accounts.find((row) => row.name === account.name.trim() || row.label === account.name.trim());
+    if (existing) {
+      summary.accounts_existing += 1;
+      continue;
+    }
+    summary.accounts_created += 1;
     const accountId = nid();
+    accounts.push({ id: accountId, name: account.name.trim(), label: (account.label || account.name).trim().slice(0, 40), ynab_id: account.ynab_id ?? null });
+    if (input.dry_run) continue;
     statements.push(
       stmt(
         db,
-        `INSERT INTO accounts (id, name, label, owner_name, kind, source, balance_cents, hidden, created_at)
-         VALUES (?, ?, ?, ?, ?, 'manual', ?, 0, ?)`,
+        `INSERT INTO accounts (id, name, label, owner_name, kind, source, balance_cents, hidden, created_at, ynab_id)
+         VALUES (?, ?, ?, ?, ?, 'manual', ?, 0, ?, ?)`,
         accountId,
         account.name.trim(),
         (account.label || account.name).trim().slice(0, 40),
@@ -979,6 +1126,7 @@ export async function importYnab(db: D1Database, actor: string, input: ImportPay
         account.kind,
         account.balance_cents,
         stamp,
+        account.ynab_id ?? null,
       ),
       stmt(
         db,
@@ -993,15 +1141,101 @@ export async function importYnab(db: D1Database, actor: string, input: ImportPay
       ),
     );
   }
-  statements.push(
-    stmt(db, "UPDATE app_meta SET cutover_on = ?, cutover_month = ? WHERE id = 1", input.cutover_on, input.month),
-    auditStmt(db, actor, "import", "budget", input.month, null, {
-      accounts: input.accounts.length,
-      groups: input.groups.length,
-    }),
-  );
-  await runBatch(db, statements);
-  return { ok: true };
+
+  const incoming = input.transactions ?? [];
+  if (incoming.length) {
+    const accountIds = [...new Set(incoming.map((tx) => tx.penny_account_id))];
+    const placeholders = accountIds.map(() => "?").join(", ");
+    const pennyRows = await all<{ id: string; account_id: string; posted_on: string; amount_cents: number; payee: string; memo: string }>(
+      db,
+      `SELECT id, account_id, posted_on, amount_cents, payee, memo FROM transactions
+       WHERE category_id IS NULL AND status IN ('pending', 'posted') AND source IN ('bank', 'manual')
+         AND account_id IN (${placeholders})`,
+      ...accountIds,
+    );
+    const plan = matchTransactions(
+      incoming.map((tx): MatchYnab => ({
+        id: tx.ynab_id,
+        accountId: tx.penny_account_id,
+        amountCents: tx.amount_cents,
+        date: tx.date,
+        payee: tx.payee ?? "",
+        memo: tx.memo ?? "",
+        categoryYnabId: tx.category_ynab_id ?? null,
+        split: tx.split === true,
+      })),
+      pennyRows.map((row): MatchPenny => ({
+        id: row.id,
+        accountId: row.account_id,
+        amountCents: row.amount_cents,
+        date: row.posted_on,
+        payee: row.payee,
+        memo: row.memo,
+      })),
+    );
+    const byYnab = new Map(incoming.map((tx) => [tx.ynab_id, tx]));
+    for (const match of plan.matched) {
+      const categoryId = categoryIdByYnab.get(match.categoryYnabId);
+      const tx = byYnab.get(match.ynabId);
+      if (!categoryId || !tx) {
+        summary.unmatched += 1;
+        if (summary.sample.unmatched.length < SAMPLE && tx) {
+          summary.sample.unmatched.push({ date: tx.date, payee: tx.payee ?? "", amount_cents: tx.amount_cents, reason: "unknown_category" });
+        }
+        continue;
+      }
+      summary.matched += 1;
+      if (summary.sample.matched.length < SAMPLE) {
+        summary.sample.matched.push({
+          penny_id: match.pennyId,
+          date: tx.date,
+          payee: tx.payee ?? "",
+          amount_cents: tx.amount_cents,
+          category: categoryNameById.get(categoryId) ?? "",
+        });
+      }
+      if (!input.dry_run) {
+        statements.push(
+          stmt(
+            db,
+            "UPDATE transactions SET category_id = ?, updated_at = ? WHERE id = ? AND category_id IS NULL",
+            categoryId,
+            stamp,
+            match.pennyId,
+          ),
+        );
+      }
+    }
+    summary.ambiguous = plan.ambiguous.length;
+    for (const item of plan.ambiguous) {
+      if (summary.sample.ambiguous.length >= SAMPLE) break;
+      const tx = byYnab.get(item.ynabId);
+      if (!tx) continue;
+      summary.sample.ambiguous.push({ date: tx.date, payee: tx.payee ?? "", amount_cents: tx.amount_cents, penny_ids: item.pennyIds });
+    }
+    for (const item of plan.unmatched) {
+      summary.unmatched += item.reason === "split" ? 0 : 1;
+      if (item.reason === "split") summary.splits += 1;
+      if (summary.sample.unmatched.length >= SAMPLE) continue;
+      const tx = byYnab.get(item.ynabId);
+      if (!tx) continue;
+      summary.sample.unmatched.push({ date: tx.date, payee: tx.payee ?? "", amount_cents: tx.amount_cents, reason: item.reason });
+    }
+  }
+
+  if (!input.dry_run) {
+    statements.push(
+      stmt(db, "UPDATE app_meta SET cutover_on = ?, cutover_month = ? WHERE id = 1", input.cutover_on, input.month),
+      auditStmt(db, actor, "import", "budget", input.month, null, {
+        accounts: summary.accounts_created,
+        groups: summary.groups_created + summary.groups_updated,
+        matched: summary.matched,
+        dry_run: false,
+      }),
+    );
+    await runBatch(db, statements);
+  }
+  return { ok: true, summary };
 }
 
 export async function importAssignments(

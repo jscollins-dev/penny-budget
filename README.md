@@ -200,28 +200,36 @@ All routes are under `/api`. Responses are JSON. A `POST`, `PUT` or `PATCH` must
 | DELETE | `/api/tokens/:id` | Remove a token. |
 | GET | `/api/export` | JSON backup. Write role. Token hashes are omitted. |
 | GET | `/api/parity?month=YYYY-MM` | Figures the import script compares. A month that is not real returns 400 `bad_date`. |
-| POST | `/api/import/ynab` | One-time import. 409 if categories already exist. |
+| POST | `/api/import/ynab` | Import or update categories, assignments, an allowlisted account, and matched transaction categories. Send `dry_run: true` to change nothing. A second run matches groups and categories on `ynab_id`. |
 | POST | `/api/import/ynab/assignments` | Update one month's assignments. |
 | GET | `/api/audit` | Recent actions, without before/after snapshots. |
 | POST | `/api/alerts/test` | Send a test alert. |
 
 ## Import from YNAB
 
-The script reads a YNAB personal access token from the environment at runtime. It is never printed. It imports open accounts, current categories, current available balances, and this month's assignments. It does not import history.
+The script reads a YNAB personal access token from the environment at runtime. It is never printed. `--budget-id` is required. The script does not pick the first budget, which may be an old archive. The 2026 budget id starts with `b3d0529f`.
 
-Create a write token in Penny first. Behind Cloudflare Access the script also needs an Access service token (see An assistant, above). Give it in `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET`, and the script sends them as `CF-Access-Client-Id` and `CF-Access-Client-Secret` on every request to Penny, never to YNAB. Without them Access answers 401.
+`--map-file` is a JSON file. `accounts` maps a YNAB account name to an existing Penny name or label. Those accounts are not created, get no opening balance, and their kind is not changed. `create` is the only list of YNAB accounts that become new manual accounts. Each of those gets an opening balance and not its transaction history. Every other YNAB account, and its transactions, is skipped. `tools/ynab-map.example.json` maps Jeremy Checking – 2528 and Wilma Checking – 4400 onto the SimpleFIN checking accounts, and creates X Money savings.
+
+For mapped accounts, the script loads YNAB transactions since `--since`, or since Penny's oldest bank line when `--since` is omitted. A Penny row matches when the account is the same, the amount in cents is exact (YNAB milliunits, half away from zero), and the dates are within 3 days. A closer payee or memo wins when several rows qualify. A tie is left uncategorized and counted as ambiguous. One Penny row is used once. A split is left uncategorized and reported; it is not given the first split's category. Unmatched YNAB rows are reported and not inserted.
+
+`--dry-run` prints the same summary and writes nothing. A real run prints it too. Account balance differences, such as 2528 showing one figure in YNAB and another in SimpleFIN, are warnings. They do not stop the import and they do not write a balance adjustment.
+
+Against local `wrangler dev` with `REQUIRE_ACCESS=false`, omit `--penny-token`. The script sends `Origin` so the local write is accepted. With `--penny-token`, that token is used instead. Behind Cloudflare Access, also set `CF_ACCESS_CLIENT_ID` and `CF_ACCESS_CLIENT_SECRET`. Those headers go to Penny, never to YNAB.
 
 ```bash
-YNAB_TOKEN='...' CF_ACCESS_CLIENT_ID='...' CF_ACCESS_CLIENT_SECRET='...' npm run import:ynab -- \
-  --api https://penny.example \
-  --penny-token 'penny_...'
+YNAB_TOKEN='...' npm run import:ynab -- \
+  --api http://localhost:8787 \
+  --budget-id 'b3d0529f-...' \
+  --map-file tools/ynab-map.example.json \
+  --since 2026-11-15 \
+  --month 2026-12 \
+  --dry-run
 ```
 
-Optional flags: `--budget-id`, `--month YYYY-MM`, `--assignments-only`, and `--access-client-id` / `--access-client-secret` in place of the environment variables. Environment variables keep the secret out of your shell history and the process list. The script never prints a token. Do not commit any of these values.
+Drop `--dry-run` to write. Add `--penny-token 'penny_...'` when Penny requires a token. Optional: `--assignments-only`, and `--access-client-id` / `--access-client-secret` in place of the environment variables. Do not commit tokens.
 
-The script then GETs `/api/parity` and exits 1 if Ready to Assign, account balances, or category available and assigned amounts differ. YNAB stores milliunits. Penny converts them to cents, half away from zero.
-
-Credit-card payment categories come across as ordinary categories. Penny does not keep YNAB's credit-card envelope math, so a plan that depends on it can fail the parity check. That is the signal to look before you trust the import.
+Credit-card payment categories come across as ordinary categories. Penny does not keep YNAB's credit-card envelope math. A difference in Ready to Assign or a category is printed as a warning after a real run.
 
 ## Local development
 

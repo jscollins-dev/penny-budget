@@ -107,7 +107,7 @@ describe("impossible dates are refused everywhere", () => {
     const root = join(__dirname, "..");
     const result = spawnSync(
       process.execPath,
-      [join(root, "tools/import-ynab.mjs"), "--api", "https://penny.example.test", "--penny-token", "penny_test_token", "--month", "2026-13"],
+      ["--experimental-strip-types", join(root, "tools/import-ynab.mjs"), "--api", "https://penny.example.test", "--penny-token", "penny_test_token", "--month", "2026-13"],
       { env: { PATH: process.env.PATH ?? "", YNAB_TOKEN: "ynab-test-token" } as unknown as NodeJS.ProcessEnv, encoding: "utf8" },
     );
     expect(result.status).toBe(1);

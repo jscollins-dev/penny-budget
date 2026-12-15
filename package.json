@@ -17,7 +17,7 @@
     "db:migrate:local": "wrangler d1 migrations apply penny --local",
     "db:migrate": "wrangler d1 migrations apply penny --remote",
     "vapid": "node tools/generate-vapid.mjs",
-    "import:ynab": "node tools/import-ynab.mjs"
+    "import:ynab": "node --experimental-strip-types tools/import-ynab.mjs"
   },
   "devDependencies": {
     "typescript": "^5.9.3",
