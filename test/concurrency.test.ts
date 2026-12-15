@@ -141,6 +141,70 @@ describe("SimpleFIN cap", () => {
     }
     expect(await runSimpleFinSync(envFor(db, { SIMPLEFIN_ACCESS_URL: FEED_URL }), "manual")).toEqual({ ok: true, error: null });
   });
+
+  it("counts a pull SimpleFIN accepts", async () => {
+    const db = freshDb();
+    slowFeed(0);
+    expect(await runSimpleFinSync(envFor(db, { SIMPLEFIN_ACCESS_URL: FEED_URL }), "manual")).toEqual({ ok: true, error: null });
+    expect(db.rows("SELECT ok, simplefin_request FROM sync_runs")).toEqual([{ ok: 1, simplefin_request: 1 }]);
+  });
+
+  it("does not count an HTTP 403 or a network error, so they do not fill the cap", async () => {
+    const db = freshDb();
+    const env = envFor(db, { SIMPLEFIN_ACCESS_URL: FEED_URL });
+    vi.stubGlobal("fetch", async () => new Response("no", { status: 403 }));
+    expect(await runSimpleFinSync(env, "manual")).toEqual({ ok: false, error: "http_403" });
+    vi.stubGlobal("fetch", async () => {
+      throw new Error("offline");
+    });
+    expect(await runSimpleFinSync(env, "manual")).toEqual({ ok: false, error: "network" });
+    expect(count(db, "sync_runs", "simplefin_request = 1")).toBe(0);
+    expect(db.rows("SELECT error_code, simplefin_request FROM sync_runs ORDER BY error_code")).toEqual([
+      { error_code: "http_403", simplefin_request: 0 },
+      { error_code: "network", simplefin_request: 0 },
+    ]);
+    slowFeed(0);
+    expect(await runSimpleFinSync(env, "manual")).toEqual({ ok: true, error: null });
+    expect(count(db, "sync_runs", "simplefin_request = 1")).toBe(1);
+  });
+
+  it("still counts HTTP 429 and a quota warning, and a 5xx or auth error does not", async () => {
+    const limited = freshDb();
+    vi.stubGlobal("fetch", async () => new Response("slow down", { status: 429 }));
+    expect(await runSimpleFinSync(envFor(limited, { SIMPLEFIN_ACCESS_URL: FEED_URL }), "manual")).toEqual({ ok: false, error: "http_429" });
+    expect(count(limited, "sync_runs", "simplefin_request = 1")).toBe(1);
+
+    const quota = freshDb();
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ errors: ["quota exceeded"], accounts: [] }), { status: 200 }));
+    expect(await runSimpleFinSync(envFor(quota, { SIMPLEFIN_ACCESS_URL: FEED_URL }), "manual")).toEqual({ ok: false, error: "quota" });
+    expect(count(quota, "sync_runs", "simplefin_request = 1")).toBe(1);
+
+    const down = freshDb();
+    vi.stubGlobal("fetch", async () => new Response("down", { status: 503 }));
+    expect(await runSimpleFinSync(envFor(down, { SIMPLEFIN_ACCESS_URL: FEED_URL }), "manual")).toEqual({ ok: false, error: "http_503" });
+    expect(count(down, "sync_runs", "simplefin_request = 1")).toBe(0);
+
+    const auth = freshDb();
+    vi.stubGlobal("fetch", async () => new Response(JSON.stringify({ errors: ["auth failed"], accounts: [] }), { status: 200 }));
+    expect(await runSimpleFinSync(envFor(auth, { SIMPLEFIN_ACCESS_URL: FEED_URL }), "manual")).toEqual({ ok: false, error: "con.auth" });
+    expect(count(auth, "sync_runs", "simplefin_request = 1")).toBe(0);
+  });
+
+  it("refuses when 23 accepted requests are already in the window", async () => {
+    const db = freshDb();
+    const calls = { n: 0 };
+    vi.stubGlobal("fetch", async () => {
+      calls.n += 1;
+      return new Response(JSON.stringify({ accounts: [] }), { status: 200 });
+    });
+    const recent = new Date(Date.now() - 3_600_000).toISOString();
+    for (let i = 0; i < SIMPLEFIN_DAILY_CAP; i++) {
+      db.run("INSERT INTO sync_runs (id, started_at, finished_at, ok, simplefin_request) VALUES (?, ?, ?, 1, 1)", `old-${i}`, recent, recent);
+    }
+    expect(await runSimpleFinSync(envFor(db, { SIMPLEFIN_ACCESS_URL: FEED_URL }), "manual")).toEqual({ ok: false, error: "cap" });
+    expect(calls.n).toBe(0);
+    expect(count(db, "sync_runs", "simplefin_request = 1")).toBe(SIMPLEFIN_DAILY_CAP);
+  });
 });
 
 describe("the scheduled handler running twice", () => {
