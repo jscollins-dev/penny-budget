@@ -100,7 +100,7 @@ describe("multi-step writes are all or nothing", () => {
     expect(db.rows("SELECT cutover_on FROM app_meta")).toEqual([{ cutover_on: null }]);
 
     db.clearFailure("transactions");
-    expect(await importYnab(db, "tester", payload)).toEqual({ ok: true });
+    expect(await importYnab(db, "tester", payload)).toMatchObject({ ok: true });
     expect(count(db, "categories")).toBe(1);
     expect(count(db, "accounts")).toBe(1);
   });

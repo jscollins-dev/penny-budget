@@ -486,7 +486,12 @@ async function api(request: Request, env: AppEnv, actor: Actor, url: URL): Promi
     return json({
       month,
       ready_to_assign_cents: budget.readyToAssignCents,
+      window_start: (await first<{ d: string | null }>(
+        env.DB,
+        "SELECT MIN(posted_on) AS d FROM transactions WHERE source = 'bank' AND status IN ('pending', 'posted')",
+      ))?.d ?? null,
       accounts: info.accounts.map((account) => ({
+        id: account.id,
         name: account.name,
         label: account.label,
         kind: account.kind,
@@ -792,7 +797,7 @@ async function api(request: Request, env: AppEnv, actor: Actor, url: URL): Promi
     const body = await readJson<Parameters<typeof importYnab>[2]>(request);
     if (body === null || typeof body !== "object") return json({ error: "bad_import" }, 400);
     const result = await importYnab(env.DB, actor.id, body);
-    return result.ok ? json({ ok: true }) : json({ error: result.error }, result.error === "already_imported" ? 409 : 400);
+    return result.ok ? json({ ok: true, dry_run: body.dry_run === true, summary: result.summary }) : json({ error: result.error }, result.error === "already_imported" ? 409 : 400);
   }
   if (request.method === "POST" && path === "/api/import/ynab/assignments") {
     const denied = mustWrite(actor);
