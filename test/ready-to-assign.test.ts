@@ -32,11 +32,11 @@ describe("Ready to Assign by month", () => {
     const db = await budgetDb();
     const now = todayIn("America/Chicago").slice(0, 7);
     const past = await (await worker.fetch(new Request(`${HOST}/?month=${shiftMonth(now, -2)}`), envFor(db))).text();
-    expect(past).toContain("Shown for this month and next only");
+    expect(past).toContain("shown for this month and next only");
     expect(past).not.toContain('<p class="figure">');
     const current = await (await worker.fetch(new Request(`${HOST}/?month=${now}`), envFor(db))).text();
     expect(current).toContain('<p class="figure">');
-    expect(current).not.toContain("Shown for this month and next only");
+    expect(current).not.toContain("shown for this month and next only");
   });
 
   it("the API returns null for a past month", async () => {

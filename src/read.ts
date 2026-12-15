@@ -794,3 +794,25 @@ export async function requestsSince(db: D1Database, iso: string): Promise<number
   );
   return row?.n ?? 0;
 }
+
+/** Every group and category, hidden ones included, for the Categories page. */
+export async function manageCategories(db: D1Database): Promise<{
+  id: string; name: string; categories: { id: string; name: string; hidden: boolean }[];
+}[]> {
+  const rows = await all<{ gid: string; gname: string; cid: string | null; cname: string | null; chidden: number | null }>(
+    db,
+    `SELECT g.id AS gid, g.name AS gname, c.id AS cid, c.name AS cname, c.hidden AS chidden
+     FROM category_groups g LEFT JOIN categories c ON c.group_id = g.id
+     ORDER BY g.sort_order, g.name, c.sort_order, c.name`,
+  );
+  const groups: { id: string; name: string; categories: { id: string; name: string; hidden: boolean }[] }[] = [];
+  for (const row of rows) {
+    let group = groups.find((item) => item.id === row.gid);
+    if (!group) {
+      group = { id: row.gid, name: row.gname, categories: [] };
+      groups.push(group);
+    }
+    if (row.cid) group.categories.push({ id: row.cid, name: row.cname ?? "", hidden: row.chidden === 1 });
+  }
+  return groups;
+}
