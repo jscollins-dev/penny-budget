@@ -270,10 +270,20 @@ async function completeRun(env: AppEnv, id: string, ok: boolean, code: string | 
 async function pullSimpleFin(accessUrl: string, startUnix: number): Promise<
   { ok: true; accounts: SfAccount[]; rowsSeen: number; warning: string | null } | { ok: false; code: string; rowsSeen: number }
 > {
-  const root = accessUrl.replace(/\/$/, "");
   let response: Response;
   try {
-    response = await fetch(`${root}/accounts?version=2&pending=1&start-date=${startUnix}`, { signal: AbortSignal.timeout(20_000) });
+    // Workers fetch() drops URL userinfo, so SimpleFIN would see an anonymous request and answer 403.
+    const url = new URL(accessUrl);
+    const user = decodeURIComponent(url.username);
+    const pass = decodeURIComponent(url.password);
+    const authorization = user !== "" || pass !== "" ? `Basic ${btoa(user + ":" + pass)}` : null;
+    url.username = "";
+    url.password = "";
+    const root = url.toString().replace(/\/$/, "");
+    response = await fetch(`${root}/accounts?version=2&pending=1&start-date=${startUnix}`, {
+      ...(authorization ? { headers: { Authorization: authorization } } : {}),
+      signal: AbortSignal.timeout(20_000),
+    });
   } catch {
     return { ok: false, code: "network", rowsSeen: 0 };
   }
