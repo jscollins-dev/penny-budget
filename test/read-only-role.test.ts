@@ -11,6 +11,11 @@ type Route = { method: string; path: string; body?: Record<string, unknown> };
 const FORM_ROUTES: Route[] = [
   { method: "POST", path: "/budget/assign", body: { category_id: "rent", month: MONTH, assigned: "10.00" } },
   { method: "POST", path: "/budget/move", body: { from_id: "rent", to_id: "food", month: MONTH, amount: "1.00" } },
+  { method: "POST", path: "/budget/cover", body: { to_id: "rent", from_id: "food", month: MONTH } },
+  { method: "POST", path: "/categories/rent/rename", body: { name: "Renamed" } },
+  { method: "POST", path: "/categories/rent/hide" },
+  { method: "POST", path: "/groups/g1/rename", body: { name: "Renamed" } },
+  { method: "POST", path: "/transactions/bulk", body: { id: "line", category_id: "food" } },
   { method: "POST", path: "/groups", body: { name: "New group" } },
   { method: "POST", path: "/categories", body: { group_id: "g1", name: "New category" } },
   { method: "POST", path: "/accounts", body: { name: "Wallet", label: "Wallet" } },
@@ -115,8 +120,8 @@ describe("a read token on every write route", () => {
   it("lists every route the router guards with mustWrite", () => {
     const source = readFileSync(join(__dirname, "../src/router.ts"), "utf8");
     const guarded = source.match(/mustWrite\(actor\)/g)?.length ?? 0;
-    // POST /accounts/:id serves three routes (update, /balance, /link) behind one check.
-    expect(FORM_ROUTES.length + API_ROUTES.length).toBe(guarded + 2);
+    // POST /accounts/:id serves three routes (update, /balance, /link) behind one check; category and group edits share one check each (+1 more).
+    expect(FORM_ROUTES.length + API_ROUTES.length).toBe(guarded + 3);
   });
 
   it("gets 403 read_only on every form route and changes nothing", async () => {

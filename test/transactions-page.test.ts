@@ -76,7 +76,7 @@ describe("transactions page", () => {
     const next = await (await worker.fetch(new Request(`${HOST}/transactions?page=2`), envFor(db))).text();
     expect(next).toContain("Page 2 of 2");
     expect(next).toContain("Previous");
-    expect((next.match(/Payee /g) ?? []).length).toBe(1);
+    expect((next.match(/class="payee"/g) ?? []).length).toBe(1);
   });
 
   it("shows one sync failure and drops it after a later success", async () => {

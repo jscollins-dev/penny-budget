@@ -146,6 +146,121 @@ export async function createCategory(db: D1Database, actor: string, groupId: str
   return { ok: true };
 }
 
+export async function renameCategory(db: D1Database, actor: string, id: string, name: string): Promise<Op> {
+  const trimmed = name.trim().slice(0, 80);
+  if (!trimmed) return { ok: false, error: "bad_name" };
+  const cat = await first<{ name: string }>(db, "SELECT name FROM categories WHERE id = ?", id);
+  if (!cat) return { ok: false, error: "not_found" };
+  await runBatch(db, [
+    stmt(db, "UPDATE categories SET name = ? WHERE id = ?", trimmed, id),
+    auditStmt(db, actor, "rename", "category", id, { name: cat.name }, { name: trimmed }),
+  ]);
+  return { ok: true };
+}
+
+export async function renameGroup(db: D1Database, actor: string, id: string, name: string): Promise<Op> {
+  const trimmed = name.trim().slice(0, 80);
+  if (!trimmed) return { ok: false, error: "bad_name" };
+  const group = await first<{ name: string }>(db, "SELECT name FROM category_groups WHERE id = ?", id);
+  if (!group) return { ok: false, error: "not_found" };
+  await runBatch(db, [
+    stmt(db, "UPDATE category_groups SET name = ? WHERE id = ?", trimmed, id),
+    auditStmt(db, actor, "rename", "category_group", id, { name: group.name }, { name: trimmed }),
+  ]);
+  return { ok: true };
+}
+
+export async function setCategoryHidden(db: D1Database, actor: string, id: string, hidden: boolean): Promise<Op> {
+  const cat = await first<{ hidden: number }>(db, "SELECT hidden FROM categories WHERE id = ?", id);
+  if (!cat) return { ok: false, error: "not_found" };
+  await runBatch(db, [
+    stmt(db, "UPDATE categories SET hidden = ? WHERE id = ?", hidden ? 1 : 0, id),
+    auditStmt(db, actor, hidden ? "hide" : "unhide", "category", id, { hidden: cat.hidden === 1 }, { hidden }),
+  ]);
+  return { ok: true };
+}
+
+/** Moves a category one step up or down inside its group. Sort orders are renumbered 1..n so ties cannot stick. */
+export async function moveCategory(db: D1Database, actor: string, id: string, direction: string): Promise<Op> {
+  if (direction !== "up" && direction !== "down") return { ok: false, error: "not_found" };
+  const cat = await first<{ group_id: string }>(db, "SELECT group_id FROM categories WHERE id = ?", id);
+  if (!cat) return { ok: false, error: "not_found" };
+  const siblings = await all<{ id: string }>(db, "SELECT id FROM categories WHERE group_id = ? ORDER BY sort_order, name", cat.group_id);
+  const index = siblings.findIndex((item) => item.id === id);
+  const swap = direction === "up" ? index - 1 : index + 1;
+  if (swap < 0 || swap >= siblings.length) return { ok: true };
+  const order = siblings.map((item) => item.id);
+  [order[index], order[swap]] = [order[swap], order[index]];
+  await runBatch(db, [
+    ...order.map((itemId, i) => stmt(db, "UPDATE categories SET sort_order = ? WHERE id = ?", i + 1, itemId)),
+    auditStmt(db, actor, "reorder", "category", id, { index }, { index: swap }),
+  ]);
+  return { ok: true };
+}
+
+/** Moves a group one step up or down among the groups. */
+export async function moveGroup(db: D1Database, actor: string, id: string, direction: string): Promise<Op> {
+  if (direction !== "up" && direction !== "down") return { ok: false, error: "not_found" };
+  const groups = await all<{ id: string }>(db, "SELECT id FROM category_groups ORDER BY sort_order, name");
+  const index = groups.findIndex((item) => item.id === id);
+  if (index < 0) return { ok: false, error: "not_found" };
+  const swap = direction === "up" ? index - 1 : index + 1;
+  if (swap < 0 || swap >= groups.length) return { ok: true };
+  const order = groups.map((item) => item.id);
+  [order[index], order[swap]] = [order[swap], order[index]];
+  await runBatch(db, [
+    ...order.map((itemId, i) => stmt(db, "UPDATE category_groups SET sort_order = ? WHERE id = ?", i + 1, itemId)),
+    auditStmt(db, actor, "reorder", "category_group", id, { index }, { index: swap }),
+  ]);
+  return { ok: true };
+}
+
+/** Sets one category on many transactions at once. Unknown ids are skipped; the count that changed comes back. */
+export async function bulkCategorize(db: D1Database, actor: string, ids: string[], categoryId: string | null): Promise<Op & { changed?: number }> {
+  const unique = [...new Set(ids)].slice(0, 200);
+  if (unique.length === 0) return { ok: false, error: "not_found" };
+  if (categoryId) {
+    const category = await first(db, "SELECT id FROM categories WHERE id = ?", categoryId);
+    if (!category) return { ok: false, error: "not_found" };
+  }
+  const found = await all<{ id: string; category_id: string | null }>(
+    db,
+    `SELECT id, category_id FROM transactions WHERE id IN (${unique.map(() => "?").join(",")}) AND status != 'merged'`,
+    ...unique,
+  );
+  if (found.length === 0) return { ok: false, error: "not_found" };
+  const stamp = nowIso();
+  await runBatch(db, [
+    ...found.map((tx) => stmt(db, "UPDATE transactions SET category_id = ?, updated_at = ? WHERE id = ?", categoryId, stamp, tx.id)),
+    ...found.map((tx) => auditStmt(db, actor, "categorize", "transaction", tx.id, { categoryId: tx.category_id }, { categoryId })),
+  ]);
+  return { ok: true, changed: found.length };
+}
+
+/**
+ * Covers an overspent category: moves its shortfall (or `amountCents`, if given) from another
+ * category into it. Built on moveMoney so it keeps every one of its checks.
+ */
+export async function coverOverspent(
+  db: D1Database,
+  actor: string,
+  toId: string,
+  fromId: string,
+  month: string,
+  amountCents: number | null,
+  today: string,
+): Promise<Op> {
+  if (!monthOk(month)) return { ok: false, error: "month_locked" };
+  let amount = amountCents;
+  if (amount === null) {
+    const budget = await computeBudget(db, month, today);
+    const target = budget.groups.flatMap((group) => group.categories).find((cat) => cat.id === toId);
+    if (!target) return { ok: false, error: "not_found" };
+    amount = Math.max(0, -target.availableCents);
+  }
+  return moveMoney(db, actor, fromId, toId, month, amount, today);
+}
+
 export async function createAccount(
   db: D1Database,
   actor: string,

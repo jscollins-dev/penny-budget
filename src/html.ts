@@ -36,9 +36,17 @@ export function esc(value: string | number | null | undefined): string {
   );
 }
 
+const ICONS: Record<string, string> = {
+  budget: '<path d="M4 7h16M4 12h16M4 17h10"/>',
+  transactions: '<path d="M7 4v14m0 0l-3-3m3 3l3-3M17 20V6m0 0l-3 3m3-3l3 3"/>',
+  bills: '<rect x="5" y="3" width="14" height="18" rx="2"/><path d="M9 8h6M9 12h6M9 16h3"/>',
+  accounts: '<rect x="3" y="6" width="18" height="12" rx="2"/><path d="M3 10h18"/>',
+  settings: '<circle cx="12" cy="12" r="3"/><path d="M12 3v3M12 18v3M3 12h3M18 12h3M5.6 5.6l2.1 2.1M16.3 16.3l2.1 2.1M18.4 5.6l-2.1 2.1M7.7 16.3l-2.1 2.1"/>',
+};
+
 function shell(title: string, active: string, body: string, vapid: string | null): string {
   const link = (href: string, id: string, label: string) =>
-    `<a href="${href}"${active === id ? ' aria-current="page"' : ""}>${label}</a>`;
+    `<a href="${href}"${active === id ? ' aria-current="page"' : ""}><svg viewBox="0 0 24 24" aria-hidden="true" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round">${ICONS[id] ?? ""}</svg><span>${label}</span></a>`;
   return `<!doctype html>
 <html lang="en">
 <head>
@@ -56,23 +64,30 @@ function shell(title: string, active: string, body: string, vapid: string | null
 </head>
 <body>
   <a class="skip" href="#main">Skip to content</a>
-  <header class="top">
-    <a class="brand" href="/">Penny</a>
-    <input id="nav-toggle" class="nav-toggle" type="checkbox">
-    <label class="nav-button" for="nav-toggle">Menu</label>
+  <div class="app">
     <nav id="site-nav" aria-label="Pages">
+      <div class="nav-inner">
+      <a class="brand" href="/">Penny</a>
       ${link("/", "budget", "Budget")}
-      ${link("/accounts", "accounts", "Accounts")}
-      ${link("/bills", "bills", "Bills")}
       ${link("/transactions", "transactions", "Transactions")}
+      ${link("/bills", "bills", "Bills")}
+      ${link("/accounts", "accounts", "Accounts")}
       ${link("/settings", "settings", "Settings")}
+      </div>
     </nav>
-  </header>
-  <main id="main">${body}</main>
-  <footer>Every dollar gets a job.</footer>
+    <div class="content">
+      <main id="main">${body}</main>
+      <footer>Every dollar gets a job.</footer>
+    </div>
+  </div>
   <script src="/app.js" defer></script>
 </body>
 </html>`;
+}
+
+function shortDate(date: string): string {
+  const [, m, d] = date.split("-").map(Number);
+  return `${["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"][m - 1] ?? ""} ${d}`;
 }
 
 function notice(text: string | null): string {
@@ -82,88 +97,150 @@ function notice(text: string | null): string {
 export function budgetPage(input: {
   budget: BudgetModel;
   attentionCount: number;
+  stale: { asOf: string | null } | null;
+  moveAmount: string;
+  moveOpen: boolean;
   notice: string | null;
   fromId: string;
   toId: string;
   timeZone: string;
   vapid: string | null;
 }): string {
+  const month = input.budget.month;
+  const editable = input.budget.editable;
+  const all = input.budget.groups.flatMap((group) => group.categories);
+  const rta = input.budget.readyToAssignCents;
   const groups = input.budget.groups.map((group) => {
+    const sum = (pick: (cat: (typeof all)[number]) => number) => group.categories.reduce((total, cat) => total + pick(cat), 0);
     const rows = group.categories.map((cat) => {
       const over = cat.availableCents < 0;
-      const chip = over && cat.suggestions[0]
-        ? `<a href="/?month=${esc(input.budget.month)}&from=${esc(cat.suggestions[0].id)}&to=${esc(cat.id)}">Cover from ${esc(cat.suggestions[0].name)}</a>`
-        : "";
-      const assigned = input.budget.editable
-        ? `<form method="post" action="/budget/assign" class="cat-form">
+      const assigned = editable
+        ? `<form method="post" action="/budget/assign" class="assign-form" data-inline>
             <input type="hidden" name="category_id" value="${esc(cat.id)}">
-            <input type="hidden" name="month" value="${esc(input.budget.month)}">
-            <label class="sr" for="assigned-${esc(cat.id)}">Assigned</label>
-            <input id="assigned-${esc(cat.id)}" name="assigned" inputmode="decimal" value="${esc(moneyInput(cat.assignedCents))}">
-            <button class="tiny" type="submit">Save</button>
+            <input type="hidden" name="month" value="${esc(month)}">
+            <label class="sr" for="assigned-${esc(cat.id)}">Assigned for ${esc(cat.name)}</label>
+            <input id="assigned-${esc(cat.id)}" name="assigned" inputmode="decimal" autocomplete="off" value="${esc(moneyInput(cat.assignedCents))}" data-initial="${esc(moneyInput(cat.assignedCents))}">
+            <button class="sr" type="submit">Save</button>
           </form>`
         : moneyCell(cat.assignedCents);
-      return `<tr>
-        <td data-label="Category">${esc(cat.name)}${cat.targetNote ? `<div class="quiet">${esc(cat.targetNote)}</div>` : ""}${chip ? `<div>${chip}</div>` : ""}</td>
-        <td data-label="Assigned">${assigned}</td>
-        <td class="num" data-label="Activity">${moneyCell(cat.activityCents)}</td>
-        <td class="num${over ? " out" : ""}" data-label="Available">${moneyCell(cat.availableCents)}</td>
-      </tr>`;
+      const source = cat.suggestions.find((item) => all.find((c) => c.id === item.id && c.availableCents >= -cat.availableCents));
+      const cover = over && editable
+        ? `<div class="cover">
+            ${source ? `<form method="post" action="/budget/cover">
+              <input type="hidden" name="month" value="${esc(month)}">
+              <input type="hidden" name="to_id" value="${esc(cat.id)}">
+              <input type="hidden" name="from_id" value="${esc(source.id)}">
+              <input type="hidden" name="amount" value="${esc(moneyInput(-cat.availableCents))}">
+              <button class="chip-button" type="submit">Cover ${esc(formatMoney(-cat.availableCents))}<span class="from-long">from ${esc(source.name)}</span></button>
+            </form>` : ""}
+            <a class="quiet-link" href="/?month=${esc(month)}&amp;move=1&amp;to=${esc(cat.id)}&amp;amount=${esc(moneyInput(-cat.availableCents))}" data-open="move-dialog" data-to="${esc(cat.id)}" data-amount="${esc(moneyInput(-cat.availableCents))}" aria-label="Cover from another category">${source ? "Other…" : "Cover from…"}</a>
+          </div>`
+        : "";
+      return `<div class="brow${over ? " over" : ""}" role="row">
+        <div class="bname" role="cell"><span class="nm">${esc(cat.name)}</span>${over ? `<span class="chip soft">Overspent</span>` : ""}${cat.targetNote ? `<span class="quiet note-line">${esc(cat.targetNote)}</span>` : ""}${cover}</div>
+        <div class="bassigned" role="cell" data-label="Assigned">${assigned}</div>
+        <div class="bactivity num" role="cell" data-label="Activity">${moneyCell(cat.activityCents)}</div>
+        <div class="bavail num" role="cell" data-label="Available"><span class="avail ${over ? "neg" : cat.availableCents > 0 ? "pos" : "zero"}">${esc(formatMoney(cat.availableCents))}</span></div>
+      </div>`;
     }).join("");
-    return `<section class="group"><h2>${esc(group.name)}</h2><div class="table-wrap"><table class="sheet stack"><thead><tr><th>Category</th><th>Assigned</th><th class="num">Activity</th><th class="num">Available</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
+    return `<details class="bgroup" open>
+      <summary class="brow ghead" role="row"><span class="bname"><span class="caret" aria-hidden="true"></span>${esc(group.name)}</span>
+        <span class="bassigned num">${esc(formatMoney(sum((c) => c.assignedCents)))}</span>
+        <span class="bactivity num">${esc(formatMoney(sum((c) => c.activityCents)))}</span>
+        <span class="bavail num">${esc(formatMoney(sum((c) => c.availableCents)))}</span></summary>
+      ${rows}
+    </details>`;
   }).join("");
-  const options = input.budget.groups.flatMap((group) => group.categories)
-    .map((cat) => `<option value="${esc(cat.id)}" ${cat.id === input.fromId ? "selected" : ""}>${esc(cat.name)}</option>`)
-    .join("");
-  const optionsTo = input.budget.groups.flatMap((group) => group.categories)
-    .map((cat) => `<option value="${esc(cat.id)}" ${cat.id === input.toId ? "selected" : ""}>${esc(cat.name)}</option>`)
+  const opts = (selected: string) => `<option value="">Choose…</option>` + all
+    .map((cat) => `<option value="${esc(cat.id)}" ${cat.id === selected ? "selected" : ""}>${esc(cat.name)} (${esc(formatMoney(cat.availableCents))})</option>`)
     .join("");
   const empty = input.budget.groups.length === 0
-    ? `<p class="note">No categories yet. Import from YNAB, or add a group below.</p>`
+    ? `<p class="note">No categories yet. Add a group below, or import from YNAB.</p>`
     : "";
-  const body = `${notice(input.notice)}
-    <section class="banner">
-      <div class="rta">
-        <div>
-          <p class="eyebrow">Ready to Assign</p>
-          ${input.budget.readyToAssignCents === null
-            ? `<p class="note">Shown for this month and next only. It uses today's account balances, so it has no meaning for ${esc(input.budget.month)}. <a href="/">Back to this month</a></p>`
-            : `<p class="figure">${esc(formatMoney(input.budget.readyToAssignCents))}</p>`}
-          <p class="asof">${input.budget.asOf ? `Bank data as of ${esc(formatAsOf(input.budget.asOf, input.timeZone))}` : "No bank sync yet"}</p>
-        </div>
-        <nav class="month-nav" aria-label="Month">
-          <a href="/?month=${esc(prevMonth(input.budget.month))}" aria-label="Previous month">←</a>
-          <strong>${esc(monthLabel(input.budget.month))}</strong>
-          <a href="/?month=${esc(nextMonth(input.budget.month))}" aria-label="Next month">→</a>
-        </nav>
+  const staleBanner = input.stale
+    ? `<p class="note stale" role="status">Bank data was last updated ${esc(formatAsOf(input.stale.asOf, input.timeZone))}, so balances may be a little behind. <a href="/settings">Refresh in Settings</a></p>`
+    : "";
+  const rtaClass = rta === null ? "" : rta < 0 ? " neg" : rta > 0 ? " pos" : " zero";
+  const body = `${notice(input.notice)}${staleBanner}
+    <div class="budget-bar">
+      <nav class="month-nav" aria-label="Month">
+        <a href="/?month=${esc(prevMonth(month))}" aria-label="Previous month">←</a>
+        <strong>${esc(monthLabel(month))}</strong>
+        <a href="/?month=${esc(nextMonth(month))}" aria-label="Next month">→</a>
+      </nav>
+      ${rta === null
+        ? `<p class="rta-pill">Ready to Assign is shown for this month and next only. <a href="/">Back to this month</a></p>`
+        : `<div class="rta-pill${rtaClass}"><span class="eyebrow">Ready to Assign</span><p class="figure">${esc(formatMoney(rta))}</p></div>`}
+      <div class="bar-actions">
+        ${editable ? `<a class="button ghost" href="/?month=${esc(month)}&amp;move=1" data-open="move-dialog">Move money</a>` : ""}
+        <a class="button ghost" href="/categories">Edit categories</a>
       </div>
-    </section>
-    ${input.attentionCount > 0 ? `<p class="note"><a href="/transactions">Needs attention (${input.attentionCount})</a></p>` : ""}
+    </div>
+    ${rta !== null && rta < 0 ? `<p class="note soft-neg" role="status">You have assigned ${esc(formatMoney(-rta))} more than the cash you have. Lower a category below, or move money from one that has extra, to bring Ready to Assign back to zero.</p>` : ""}
+    ${input.attentionCount > 0 ? `<p class="note"><a href="/transactions">Needs attention (${input.attentionCount})</a> · a few things are waiting for a quick look.</p>` : ""}
     ${empty}
-    ${groups}
-    ${input.budget.editable && options ? `<section class="section card" style="padding:1rem">
-      <h2>Move money</h2>
-      <form method="post" action="/budget/move" class="inline">
-        <input type="hidden" name="month" value="${esc(input.budget.month)}">
-        <label>From <select name="from_id">${options}</select></label>
-        <label>To <select name="to_id">${optionsTo}</select></label>
-        <label>Amount <input name="amount" inputmode="decimal" placeholder="0.00"></label>
-        <button type="submit">Move</button>
+    <div class="budget" data-budget role="table" aria-label="Budget for ${esc(monthLabel(month))}">
+      <div class="brow bhead" role="row"><span class="bname" role="columnheader">Category</span><span class="bassigned" role="columnheader">Assigned</span><span class="bactivity num" role="columnheader">Activity</span><span class="bavail num" role="columnheader">Available</span></div>
+      ${groups}
+    </div>
+    ${editable && all.length ? `<dialog id="move-dialog" class="dialog"${input.moveOpen ? " open" : ""}>
+      <form method="post" action="/budget/move" class="stack-form">
+        <h2>Move money</h2>
+        <input type="hidden" name="month" value="${esc(month)}">
+        <label>From <select name="from_id" required>${opts(input.fromId)}</select></label>
+        <label>To <select name="to_id" required>${opts(input.toId)}</select></label>
+        <label>Amount <input name="amount" inputmode="decimal" placeholder="0.00" value="${esc(input.moveAmount)}" required></label>
+        <div class="dialog-actions"><a class="button ghost" href="/?month=${esc(month)}" data-close>Cancel</a><button type="submit">Move</button></div>
       </form>
-    </section>` : ""}
-    <section class="section">
+    </dialog>` : ""}`;
+  return shell("Budget", "budget", body, input.vapid);
+}
+
+export function categoriesPage(input: {
+  groups: { id: string; name: string; categories: { id: string; name: string; hidden: boolean }[] }[];
+  notice: string | null;
+  timeZone: string;
+  vapid: string | null;
+}): string {
+  const arrows = (base: string) => `<form method="post" action="${base}/up" class="mini"><button class="ghost tiny" type="submit" aria-label="Move up">↑</button></form>
+      <form method="post" action="${base}/down" class="mini"><button class="ghost tiny" type="submit" aria-label="Move down">↓</button></form>`;
+  const groups = input.groups.map((group) => `<section class="panel cat-group">
+      <div class="cat-head">
+        <form method="post" action="/groups/${esc(group.id)}/rename" class="rename">
+          <label class="sr" for="g-${esc(group.id)}">Group name</label>
+          <input id="g-${esc(group.id)}" name="name" value="${esc(group.name)}" required>
+          <button class="ghost tiny" type="submit">Rename</button>
+        </form>
+        ${arrows(`/groups/${esc(group.id)}`)}
+      </div>
+      ${group.categories.map((cat) => `<div class="cat-row${cat.hidden ? " is-hidden" : ""}">
+        <form method="post" action="/categories/${esc(cat.id)}/rename" class="rename">
+          <label class="sr" for="c-${esc(cat.id)}">Category name</label>
+          <input id="c-${esc(cat.id)}" name="name" value="${esc(cat.name)}" required>
+          <button class="ghost tiny" type="submit">Rename</button>
+        </form>
+        ${arrows(`/categories/${esc(cat.id)}`)}
+        <form method="post" action="/categories/${esc(cat.id)}/${cat.hidden ? "unhide" : "hide"}" class="mini"><button class="ghost tiny" type="submit">${cat.hidden ? "Show" : "Hide"}</button></form>
+      </div>`).join("") || `<p class="quiet pad">No categories in this group yet.</p>`}
+    </section>`).join("");
+  const options = input.groups.map((group) => `<option value="${esc(group.id)}">${esc(group.name)}</option>`).join("");
+  const body = `${notice(input.notice)}
+    <div class="page-head"><h1>Categories</h1><a class="button ghost" href="/">Back to budget</a></div>
+    <p class="quiet">Rename, reorder or hide categories. A hidden category leaves the budget once it is at zero, and its history stays.</p>
+    ${groups}
+    <section class="section panel pad">
       <h2>Add</h2>
       <form method="post" action="/groups" class="inline">
         <label>New group <input name="name" required></label>
         <button type="submit">Add group</button>
       </form>
-      <form method="post" action="/categories" class="inline">
-        <label>Group <select name="group_id">${input.budget.groups.map((group) => `<option value="${esc(group.id)}">${esc(group.name)}</option>`).join("")}</select></label>
-        <label>New category <input name="name"></label>
+      ${options ? `<form method="post" action="/categories" class="inline">
+        <label>Group <select name="group_id">${options}</select></label>
+        <label>New category <input name="name" required></label>
         <button type="submit">Add category</button>
-      </form>
+      </form>` : ""}
     </section>`;
-  return shell("Budget", "budget", body, input.vapid);
+  return shell("Categories", "budget", body, input.vapid);
 }
 
 export function accountsPage(input: {
@@ -212,11 +289,11 @@ export function accountPage(input: {
       <td>
         <form method="post" action="/transactions/${esc(tx.id)}/category" class="inline">
           <label class="sr" for="acct-cat-${esc(tx.id)}">Category</label>
-          <select id="acct-cat-${esc(tx.id)}" name="category_id">
+          <select id="acct-cat-${esc(tx.id)}" name="category_id" data-autosubmit>
             <option value="">Ready to Assign</option>
             ${input.categories.map((cat) => `<option value="${esc(cat.id)}" ${cat.id === tx.categoryId ? "selected" : ""}>${esc(cat.name)}</option>`).join("")}
           </select>
-          <button class="ghost" type="submit">Save</button>
+          <noscript><button class="ghost" type="submit">Save</button></noscript>
         </form>
         ${tx.source === "manual" && (tx.status === "pending" || (tx.status === "posted" && input.account.source === "manual")) ? `<form method="post" action="/transactions/${esc(tx.id)}/delete"><button class="ghost" type="submit">Delete</button></form>` : ""}
         ${tx.source === "manual" && input.account.source === "manual" && (tx.status === "pending" || tx.status === "posted") ? `<details><summary>Edit</summary>
@@ -299,15 +376,34 @@ export function billsPage(input: {
   vapid: string | null;
 }): string {
   const strips = input.views.map((view) => {
-    const days = view.days.slice(0, input.showDays).map((day) => {
+    const tiles: string[] = [];
+    let run: { from: string; to: string; end: number } | null = null;
+    const flush = () => {
+      if (!run) return;
+      const range = run.from === run.to ? shortDate(run.from) : `${shortDate(run.from)} – ${shortDate(run.to)}`;
+      tiles.push(`<article class="day quiet-day"><span class="quiet">${esc(range)}</span><strong>${esc(formatMoney(run.end))}</strong><span class="dot">no change</span></article>`);
+      run = null;
+    };
+    for (const day of view.days) {
+      const isLow = day.date === view.lowestDate;
+      if (day.events.length === 0 && !isLow) {
+        if (run && run.end === day.endCents) run.to = day.date;
+        else {
+          flush();
+          run = { from: day.date, to: day.date, end: day.endCents };
+        }
+        continue;
+      }
+      flush();
       const dots = day.events.map((event) => `<span class="dot ${esc(event.status)}">${esc(event.name)} ${esc(formatMoney(event.direction === "income" ? event.amountCents : -event.amountCents))}</span>`).join("");
-      const low = day.date === view.lowestDate && view.moveCents > 0 ? " low" : "";
-      return `<article class="day${low}"><span class="quiet">${esc(day.date.slice(5))}</span><strong>${esc(formatMoney(day.endCents))}</strong>${dots}</article>`;
-    }).join("");
+      const short = isLow && view.moveCents > 0;
+      tiles.push(`<article class="day${isLow ? (short ? " low short" : " low") : ""}"><span class="quiet">${esc(shortDate(day.date))}</span><strong class="${day.endCents < 0 ? "neg" : ""}">${esc(formatMoney(day.endCents))}</strong>${isLow ? `<span class="chip ${short ? "soft" : "calm"}">Lowest</span>` : ""}${dots}</article>`);
+    }
+    flush();
     const callout = view.moveCents > 0
-      ? `<p class="note short">Move ${esc(formatMoney(view.moveCents))} into ${esc(view.label)}. Lowest ${esc(formatMoney(view.lowestCents))} on ${esc(view.lowestDate)}.</p>`
-      : "";
-    return `<section class="section"><h2>${esc(view.label)}</h2><p class="quiet">As of ${esc(formatAsOf(view.asOf, input.timeZone))} · starting ${esc(formatMoney(view.startCents))}</p>${callout}<div class="strip">${days}</div></section>`;
+      ? `<div class="callout"><strong>Move ${esc(formatMoney(view.moveCents))} into ${esc(view.label)} by ${esc(shortDate(view.lowestDate))}.</strong> <span>That keeps it from dipping to ${esc(formatMoney(view.lowestCents))}${view.billName ? `, when ${esc(view.billName)} comes out` : ""}.</span> <a href="/?move=1" class="quiet-link">Open budget</a></div>`
+      : `<p class="note ok">${esc(view.label)} stays above its cushion. Lowest point is ${esc(formatMoney(view.lowestCents))} on ${esc(shortDate(view.lowestDate))}.</p>`;
+    return `<section class="section"><h2>${esc(view.label)}</h2><p class="quiet">As of ${esc(formatAsOf(view.asOf, input.timeZone))} · starting ${esc(formatMoney(view.startCents))}</p>${callout}<div class="strip">${tiles.join("")}</div></section>`;
   }).join("");
   const grouped = new Map<string, { kind: string; body: string; count: number; latest: string }>();
   for (const alert of input.alerts) {
@@ -374,28 +470,24 @@ export function transactionsPage(input: {
   accounts: { id: string; label: string }[];
   categories: { id: string; name: string }[];
   attention: ReviewItem[];
-  accountId: string;
-  needsCategory: boolean;
+  filter: { accountId: string; needsCategory: boolean; categoryId: string; q: string; from: string; to: string };
+  uncategorizedCount: number;
   page: number;
   pageCount: number;
   total: number;
+  pageQuery: (page: number) => string;
   returnQuery: string;
+  today: string;
   notice: string | null;
+  timeZone: string;
   vapid: string | null;
 }): string {
+  const f = input.filter;
   const categoryOptions = (selected: string | null) =>
     input.categories.map((cat) => `<option value="${esc(cat.id)}" ${cat.id === selected ? "selected" : ""}>${esc(cat.name)}</option>`).join("");
-  const accountOptions = input.accounts
-    .map((account) => `<option value="${esc(account.id)}" ${account.id === input.accountId ? "selected" : ""}>${esc(account.label)}</option>`)
+  const accountOptions = (selected: string) => input.accounts
+    .map((account) => `<option value="${esc(account.id)}" ${account.id === selected ? "selected" : ""}>${esc(account.label)}</option>`)
     .join("");
-  const query = (page: number) => {
-    const params = new URLSearchParams();
-    if (input.accountId) params.set("account", input.accountId);
-    if (input.needsCategory) params.set("needs", "category");
-    if (page > 1) params.set("page", String(page));
-    const text = params.toString();
-    return text ? `?${text}` : "";
-  };
   const attention = input.attention.map((item) => `<article class="item">
       <h3>${esc(item.title)}</h3>
       <p>${esc(item.detail)}</p>
@@ -404,49 +496,74 @@ export function transactionsPage(input: {
         ${item.forms.map((form) => `<form method="post" action="${esc(form.action)}">${Object.entries(form.fields).map(([key, value]) => `<input type="hidden" name="${esc(key)}" value="${esc(value)}">`).join("")}<button class="ghost tiny" type="submit">${esc(form.label)}</button></form>`).join("")}
       </div>
     </article>`).join("");
-  const rows = input.rows.map((tx) => `<tr>
-      <td data-label="Date">${esc(tx.date)}</td>
-      <td data-label="Payee">${esc(tx.payee || "No payee")}</td>
-      <td data-label="Account">${esc(tx.accountLabel)}</td>
-      <td data-label="Category">
-        <form method="post" action="/transactions/${esc(tx.id)}/category" class="cat-form">
+  const rows = input.rows.map((tx) => `<tr class="${tx.categoryId ? "" : "uncat"}">
+      <td class="pick" data-label=""><input type="checkbox" name="id" value="${esc(tx.id)}" form="bulk" aria-label="Select ${esc(tx.payee || "transaction")}"></td>
+      <td class="date" data-label="Date">${esc(shortDate(tx.date))}</td>
+      <td class="payee" data-label="Payee">${esc(tx.payee || "No payee")}${tx.status === "pending" ? ` <span class="pill pending">Pending</span>` : ""}<div class="quiet acct"><span class="d">${esc(shortDate(tx.date))} · </span>${esc(tx.accountLabel)}</div></td>
+      <td class="cat" data-label="Category">
+        <form method="post" action="/transactions/${esc(tx.id)}/category" class="cat-form" data-inline>
           <input type="hidden" name="next" value="transactions">
           <input type="hidden" name="return" value="${esc(input.returnQuery)}">
           <label class="sr" for="category-${esc(tx.id)}">Category</label>
-          <select id="category-${esc(tx.id)}" name="category_id">
-            <option value="">None</option>
+          <select id="category-${esc(tx.id)}" name="category_id" data-autosubmit>
+            <option value="">Needs a category</option>
             ${categoryOptions(tx.categoryId)}
           </select>
-          <button class="tiny" type="submit">Save</button>
+          <noscript><button class="tiny" type="submit">Save</button></noscript>
         </form>
       </td>
-      <td data-label="Status">${tx.status === "pending" ? `<span class="pill pending">Pending</span>` : esc(tx.status)}</td>
-      <td class="num" data-label="Amount">${moneyCell(tx.amountCents)}</td>
+      <td class="num amt" data-label="Amount">${moneyCell(tx.amountCents)}</td>
     </tr>`).join("");
+  const filtered = Boolean(f.q || f.accountId || f.categoryId || f.from || f.to || f.needsCategory);
   const body = `${notice(input.notice)}
-    <h1>Transactions</h1>
-    <details class="attention panel"${input.attention.length ? " open" : ""}>
+    <div class="page-head"><h1>Transactions</h1>
+      ${input.uncategorizedCount > 0 && !f.needsCategory ? `<a class="chip soft big" href="/transactions?needs=category">${input.uncategorizedCount} need${input.uncategorizedCount === 1 ? "s" : ""} a category</a>` : ""}
+    </div>
+    ${input.attention.length
+      ? `<details class="attention panel" open>
       <summary>Needs attention <span class="count">${input.attention.length}</span></summary>
-      ${attention || `<p class="quiet">Nothing else is waiting.</p>`}
+      ${attention}
+    </details>`
+      : `<p class="note ok"><strong>Needs attention</strong> · nothing is waiting right now.</p>`}
+    <details class="panel add-tx" open>
+      <summary>Add a transaction</summary>
+      <form method="post" action="/transactions" class="add-grid">
+        <input type="hidden" name="next" value="transactions">
+        <input type="hidden" name="return" value="${esc(input.returnQuery)}">
+        <label>Account <select name="account_id" required>${accountOptions(f.accountId)}</select></label>
+        <label>Date <input type="date" name="date" value="${esc(input.today)}" required></label>
+        <label>Payee <input name="payee" autocomplete="off"></label>
+        <label>Amount <input name="amount" inputmode="decimal" placeholder="12.34" required></label>
+        <label>Direction <select name="direction"><option value="out">Out</option><option value="in">In</option></select></label>
+        <label>Category <select name="category_id"><option value="">None yet</option>${categoryOptions(null)}</select></label>
+        <button type="submit">Add</button>
+      </form>
     </details>
-    <form method="get" action="/transactions" class="filters">
-      <label>Account
-        <select name="account">
-          <option value="">All</option>
-          ${accountOptions}
-        </select>
-      </label>
-      <label class="check"><input type="checkbox" name="needs" value="category" ${input.needsCategory ? "checked" : ""}> Needs a category</label>
-      <button class="ghost" type="submit">Filter</button>
+    <form method="get" action="/transactions" class="filters panel">
+      <label class="grow">Search <input type="search" name="q" value="${esc(f.q)}" placeholder="Payee or memo"></label>
+      <label>Account <select name="account"><option value="">All</option>${accountOptions(f.accountId)}</select></label>
+      <label>Category <select name="category"><option value="">All</option><option value="none" ${f.categoryId === "none" ? "selected" : ""}>Uncategorized</option>${categoryOptions(f.categoryId)}</select></label>
+      <label>From <input type="date" name="from" value="${esc(f.from)}"></label>
+      <label>To <input type="date" name="to" value="${esc(f.to)}"></label>
+      <label class="check"><input type="checkbox" name="needs" value="category" ${f.needsCategory ? "checked" : ""}> Needs a category</label>
+      <button type="submit">Filter</button>
+      ${filtered ? `<a class="button ghost" href="/transactions">Clear</a>` : ""}
     </form>
-    <p class="quiet">${input.total} ${input.total === 1 ? "transaction" : "transactions"}</p>
+    <p class="quiet count-line">${input.total} ${input.total === 1 ? "transaction" : "transactions"}</p>
+    ${rows ? `<form id="bulk" method="post" action="/transactions/bulk" class="bulkbar">
+      <input type="hidden" name="return" value="${esc(input.returnQuery)}">
+      <label class="check"><input type="checkbox" data-select-all> Select all</label>
+      <label class="sr" for="bulk-cat">Category for selected</label>
+      <select id="bulk-cat" name="category_id"><option value="">Clear category</option>${categoryOptions(null)}</select>
+      <button class="ghost" type="submit">Categorize selected</button>
+    </form>` : ""}
     ${rows
-      ? `<div class="table-wrap"><table class="sheet stack"><thead><tr><th>Date</th><th>Payee</th><th>Account</th><th>Category</th><th>Status</th><th class="num">Amount</th></tr></thead><tbody>${rows}</tbody></table></div>`
+      ? `<div class="table-wrap"><table class="sheet stack txs"><thead><tr><th class="pick"><span class="sr">Select</span></th><th>Date</th><th>Payee</th><th>Category</th><th class="num">Amount</th></tr></thead><tbody>${rows}</tbody></table></div>`
       : `<p class="note">No transactions match.</p>`}
     <nav class="pager" aria-label="Pages">
-      ${input.page > 1 ? `<a href="/transactions${esc(query(input.page - 1))}">Previous</a>` : ""}
+      ${input.page > 1 ? `<a href="/transactions${esc(input.pageQuery(input.page - 1))}">Previous</a>` : ""}
       <span>Page ${input.page} of ${input.pageCount}</span>
-      ${input.page < input.pageCount ? `<a href="/transactions${esc(query(input.page + 1))}">Next</a>` : ""}
+      ${input.page < input.pageCount ? `<a href="/transactions${esc(input.pageQuery(input.page + 1))}">Next</a>` : ""}
     </nav>`;
   return shell("Transactions", "transactions", body, input.vapid);
 }
