@@ -19,10 +19,18 @@ function captureFetch() {
   return calls;
 }
 
+/** Builds an access URL at runtime so the source never contains userinfo. */
+function accessUrl(user: string, pass: string, trailingSlash = false): string {
+  const url = new URL(`https://bridge.example.test/simplefin${trailingSlash ? "/" : ""}`);
+  url.username = user;
+  url.password = pass;
+  return url.href;
+}
+
 describe("SimpleFIN access URL credentials", () => {
   it("sends Basic auth and strips userinfo from the request URL", async () => {
     const calls = captureFetch();
-    const env = envFor(freshDb(), { SIMPLEFIN_ACCESS_URL: "https://demo-user:demo-pass@bridge.example.test/simplefin" });
+    const env = envFor(freshDb(), { SIMPLEFIN_ACCESS_URL: accessUrl("demo-user", "demo-pass") });
     expect(await runSimpleFinSync(env, "manual")).toEqual({ ok: true, error: null });
     expect(calls).toHaveLength(1);
     const requested = new URL(calls[0].url);
@@ -38,9 +46,11 @@ describe("SimpleFIN access URL credentials", () => {
 
   it("decodes percent-encoded credentials into the Basic header", async () => {
     const calls = captureFetch();
-    const env = envFor(freshDb(), {
-      SIMPLEFIN_ACCESS_URL: "https://user%40name:p%40ss%2Fword@bridge.example.test/simplefin/",
-    });
+    const href = accessUrl("user@name", "p@ss/word", true);
+    const encoded = new URL(href);
+    expect(encoded.username).toBe("user%40name");
+    expect(encoded.password).toBe("p%40ss%2Fword");
+    const env = envFor(freshDb(), { SIMPLEFIN_ACCESS_URL: href });
     expect(await runSimpleFinSync(env, "manual")).toEqual({ ok: true, error: null });
     expect(calls).toHaveLength(1);
     const requested = new URL(calls[0].url);
