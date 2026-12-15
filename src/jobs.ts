@@ -150,8 +150,9 @@ export async function runSimpleFinSync(
 }
 
 async function leasedSync(env: AppEnv, accessUrl: string, settings: Settings, source: "schedule" | "manual"): Promise<{ ok: boolean; error: string | null }> {
-  // The cap check and the record of this request are one statement, so the cap is strict:
-  // the row is inserted only while fewer than SIMPLEFIN_DAILY_CAP requests are in the last 24 hours.
+  // The cap check and the reservation are one statement, so the cap is strict:
+  // the row is inserted only while fewer than SIMPLEFIN_DAILY_CAP accepted requests are in the last 24 hours.
+  // The slot starts counted. It is released after the call when SimpleFIN did not accept it.
   const runId = nid();
   const started = nowIso();
   const counted = await exec(
@@ -197,12 +198,12 @@ async function leasedSync(env: AppEnv, accessUrl: string, settings: Settings, so
           ttl: 43_200,
         });
       }
-      await completeRun(env, runId, false, pulled.code, pulled.rowsSeen, 0);
+      await completeRun(env, runId, false, pulled.code, pulled.rowsSeen, 0, countsTowardCap(false, pulled.code));
       log("sync_failed", { code: pulled.code, source });
       return { ok: false, error: pulled.code };
     }
     const inserted = await applyFeed(env, pulled.accounts, settings, meta?.cutover_on ?? null, startUnix);
-    await completeRun(env, runId, true, pulled.warning, pulled.rowsSeen, inserted);
+    await completeRun(env, runId, true, pulled.warning, pulled.rowsSeen, inserted, true);
     if (pulled.warning === "quota" || pulled.warning === "con.auth") {
       if (pulled.warning === "quota") {
         await setSyncBackoffUntil(env.DB, new Date(Date.now() + 6 * 3600 * 1000).toISOString());
@@ -231,7 +232,7 @@ async function leasedSync(env: AppEnv, accessUrl: string, settings: Settings, so
     return { ok: true, error: null };
   } catch (error) {
     const code = error instanceof FeedWriteError ? "write_failed" : "network";
-    await completeRun(env, runId, false, code, 0, 0);
+    await completeRun(env, runId, false, code, 0, 0, countsTowardCap(false, code));
     log("sync_failed", { code, name: error instanceof Error ? error.name : "error", source });
     return { ok: false, error: code };
   }
@@ -254,17 +255,31 @@ async function finish(env: AppEnv, ok: boolean, code: string, seen: number, crea
   return { ok, error: ok ? null : code };
 }
 
-async function completeRun(env: AppEnv, id: string, ok: boolean, code: string | null, seen: number, created: number): Promise<void> {
+async function completeRun(env: AppEnv, id: string, ok: boolean, code: string | null, seen: number, created: number, counted: boolean): Promise<void> {
   await exec(
     env.DB,
-    "UPDATE sync_runs SET finished_at = ?, ok = ?, error_code = ?, rows_seen = ?, rows_new = ? WHERE id = ?",
+    "UPDATE sync_runs SET finished_at = ?, ok = ?, error_code = ?, rows_seen = ?, rows_new = ?, simplefin_request = ? WHERE id = ?",
     nowIso(),
     ok ? 1 : 0,
     code,
     seen,
     created,
+    counted ? 1 : 0,
     id,
   );
+}
+
+/**
+ * A slot counts when SimpleFIN accepted the request: any 2xx, including a quota warning,
+ * and HTTP 429. Auth failures, network errors, and 5xx release the slot reserved before the call.
+ * A local write failure still counts: SimpleFIN already accepted that request.
+ */
+function countsTowardCap(ok: boolean, code: string | null): boolean {
+  if (ok || code === "quota" || code === "http_429" || code === "write_failed") return true;
+  if (code === "network" || code === "con.auth" || code === "http_401" || code === "http_403") return false;
+  if (code != null && /^http_5\d\d$/.test(code)) return false;
+  if (code != null && /^http_4\d\d$/.test(code)) return false;
+  return true;
 }
 
 async function pullSimpleFin(accessUrl: string, startUnix: number): Promise<
