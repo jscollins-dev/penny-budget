@@ -1,6 +1,22 @@
 import { formatMoney, moneyInput } from "./domain/cents";
-import { zonedParts } from "./domain/dates";
+import { nextMonth, zonedParts } from "./domain/dates";
 import type { BudgetModel, ProjectionView, ReviewItem } from "./read";
+
+const MONTH_NAMES = ["January", "February", "March", "April", "May", "June", "July", "August", "September", "October", "November", "December"];
+
+function prevMonth(month: string): string {
+  const [y, m] = month.split("-").map(Number);
+  return new Date(Date.UTC(y, m - 2, 1)).toISOString().slice(0, 7);
+}
+
+function monthLabel(month: string): string {
+  const [y, m] = month.split("-").map(Number);
+  return `${MONTH_NAMES[m - 1] ?? month} ${y}`;
+}
+
+function moneyCell(cents: number): string {
+  return `<span class="money${cents < 0 ? " out" : ""}">${esc(formatMoney(cents))}</span>`;
+}
 
 export function moneyInputValue(cents: number): string {
   return moneyInput(cents);
@@ -28,7 +44,7 @@ function shell(title: string, active: string, body: string, vapid: string | null
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <meta name="theme-color" content="#1e4636">
+  <meta name="theme-color" content="#0f6b4c">
   <meta name="robots" content="noindex">
   <meta name="apple-mobile-web-app-capable" content="yes">
   <title>${esc(title)} · Penny</title>
@@ -42,11 +58,13 @@ function shell(title: string, active: string, body: string, vapid: string | null
   <a class="skip" href="#main">Skip to content</a>
   <header class="top">
     <a class="brand" href="/">Penny</a>
-    <nav>
+    <input id="nav-toggle" class="nav-toggle" type="checkbox">
+    <label class="nav-button" for="nav-toggle">Menu</label>
+    <nav id="site-nav" aria-label="Pages">
       ${link("/", "budget", "Budget")}
       ${link("/accounts", "accounts", "Accounts")}
       ${link("/bills", "bills", "Bills")}
-      ${link("/review", "review", "Review")}
+      ${link("/transactions", "transactions", "Transactions")}
       ${link("/settings", "settings", "Settings")}
     </nav>
   </header>
@@ -63,7 +81,7 @@ function notice(text: string | null): string {
 
 export function budgetPage(input: {
   budget: BudgetModel;
-  waiting: boolean;
+  attentionCount: number;
   notice: string | null;
   fromId: string;
   toId: string;
@@ -74,27 +92,25 @@ export function budgetPage(input: {
     const rows = group.categories.map((cat) => {
       const over = cat.availableCents < 0;
       const chip = over && cat.suggestions[0]
-        ? `<a class="chip" href="/?month=${esc(input.budget.month)}&from=${esc(cat.suggestions[0].id)}&to=${esc(cat.id)}">Cover from ${esc(cat.suggestions[0].name)}</a>`
+        ? `<a href="/?month=${esc(input.budget.month)}&from=${esc(cat.suggestions[0].id)}&to=${esc(cat.id)}">Cover from ${esc(cat.suggestions[0].name)}</a>`
         : "";
       const assigned = input.budget.editable
-        ? `<form method="post" action="/budget/assign" class="inline">
+        ? `<form method="post" action="/budget/assign" class="cat-form">
             <input type="hidden" name="category_id" value="${esc(cat.id)}">
             <input type="hidden" name="month" value="${esc(input.budget.month)}">
-            <label>Assigned <input name="assigned" inputmode="decimal" value="${esc(moneyInput(cat.assignedCents))}"></label>
-            <button type="submit">Save</button>
+            <label class="sr" for="assigned-${esc(cat.id)}">Assigned</label>
+            <input id="assigned-${esc(cat.id)}" name="assigned" inputmode="decimal" value="${esc(moneyInput(cat.assignedCents))}">
+            <button class="tiny" type="submit">Save</button>
           </form>`
-        : `<div><span>Assigned</span><strong>${esc(formatMoney(cat.assignedCents))}</strong></div>`;
-      return `<article class="cat${over ? " short" : ""}">
-        <div class="cat-top"><h3>${esc(cat.name)}</h3>${cat.targetNote ? `<span class="quiet">${esc(cat.targetNote)}</span>` : ""}</div>
-        ${chip}
-        <div class="metrics">
-          ${assigned}
-          <div><span>Activity</span><strong>${esc(formatMoney(cat.activityCents))}</strong></div>
-          <div><span>Available</span><strong>${esc(formatMoney(cat.availableCents))}</strong></div>
-        </div>
-      </article>`;
+        : moneyCell(cat.assignedCents);
+      return `<tr>
+        <td data-label="Category">${esc(cat.name)}${cat.targetNote ? `<div class="quiet">${esc(cat.targetNote)}</div>` : ""}${chip ? `<div>${chip}</div>` : ""}</td>
+        <td data-label="Assigned">${assigned}</td>
+        <td class="num" data-label="Activity">${moneyCell(cat.activityCents)}</td>
+        <td class="num${over ? " out" : ""}" data-label="Available">${moneyCell(cat.availableCents)}</td>
+      </tr>`;
     }).join("");
-    return `<section class="group"><h2>${esc(group.name)}</h2>${rows}</section>`;
+    return `<section class="group"><h2>${esc(group.name)}</h2><div class="table-wrap"><table class="sheet stack"><thead><tr><th>Category</th><th>Assigned</th><th class="num">Activity</th><th class="num">Available</th></tr></thead><tbody>${rows}</tbody></table></div></section>`;
   }).join("");
   const options = input.budget.groups.flatMap((group) => group.categories)
     .map((cat) => `<option value="${esc(cat.id)}" ${cat.id === input.fromId ? "selected" : ""}>${esc(cat.name)}</option>`)
@@ -107,17 +123,22 @@ export function budgetPage(input: {
     : "";
   const body = `${notice(input.notice)}
     <section class="banner">
-      <p class="eyebrow">Ready to Assign</p>
-      ${input.budget.readyToAssignCents === null
-        ? `<p class="note">Shown for this month and next only. It uses today's account balances, so it has no meaning for ${esc(input.budget.month)}. <a href="/">Back to this month</a></p>`
-        : `<p class="figure">${esc(formatMoney(input.budget.readyToAssignCents))}</p>`}
-      <p class="asof">Bank data as of ${esc(formatAsOf(input.budget.asOf, input.timeZone))}</p>
-      <form method="get" action="/" class="inline">
-        <label>Month <input name="month" value="${esc(input.budget.month)}" pattern="\\d{4}-\\d{2}"></label>
-        <button class="ghost" type="submit">Show</button>
-      </form>
+      <div class="rta">
+        <div>
+          <p class="eyebrow">Ready to Assign</p>
+          ${input.budget.readyToAssignCents === null
+            ? `<p class="note">Shown for this month and next only. It uses today's account balances, so it has no meaning for ${esc(input.budget.month)}. <a href="/">Back to this month</a></p>`
+            : `<p class="figure">${esc(formatMoney(input.budget.readyToAssignCents))}</p>`}
+          <p class="asof">${input.budget.asOf ? `Bank data as of ${esc(formatAsOf(input.budget.asOf, input.timeZone))}` : "No bank sync yet"}</p>
+        </div>
+        <nav class="month-nav" aria-label="Month">
+          <a href="/?month=${esc(prevMonth(input.budget.month))}" aria-label="Previous month">←</a>
+          <strong>${esc(monthLabel(input.budget.month))}</strong>
+          <a href="/?month=${esc(nextMonth(input.budget.month))}" aria-label="Next month">→</a>
+        </nav>
+      </div>
     </section>
-    ${input.waiting ? `<p class="note">Something is waiting in Review.</p>` : ""}
+    ${input.attentionCount > 0 ? `<p class="note"><a href="/transactions">Needs attention (${input.attentionCount})</a></p>` : ""}
     ${empty}
     ${groups}
     ${input.budget.editable && options ? `<section class="section card" style="padding:1rem">
@@ -151,15 +172,15 @@ export function accountsPage(input: {
   timeZone: string;
   vapid: string | null;
 }): string {
-  const cards = input.accounts.filter((account) => !account.hidden).map((account) => `<article class="account-card card">
-      <a href="/accounts/${esc(account.id)}"><strong>${esc(account.label)}</strong></a>
-      <p class="money">${esc(formatMoney(account.balance))}</p>
-      <p class="quiet">${esc(account.kind === "on_budget" ? "On budget" : "Tracking")} · ${esc(account.source === "simplefin" ? "Bank feed" : "Manual")} · ${account.pending} pending</p>
-      <p class="quiet">As of ${esc(formatAsOf(account.asOf, input.timeZone))}</p>
-    </article>`).join("");
+  const rows = input.accounts.filter((account) => !account.hidden).map((account) => `<tr>
+      <td><a href="/accounts/${esc(account.id)}">${esc(account.label)}</a>${account.pending ? `<div class="quiet">${account.pending} pending</div>` : ""}</td>
+      <td>${esc(account.kind === "on_budget" ? "On budget" : "Tracking")}</td>
+      <td class="num">${moneyCell(account.balance)}</td>
+      <td>${esc(formatAsOf(account.asOf, input.timeZone))}</td>
+    </tr>`).join("");
   const body = `${notice(input.notice)}
     <h1>Accounts</h1>
-    <div class="accounts">${cards || `<p class="note">Nothing needs you here yet. Add a manual account, or run a bank sync.</p>`}</div>
+    ${rows ? `<div class="table-wrap"><table class="sheet"><thead><tr><th>Account</th><th>Kind</th><th class="num">Balance</th><th>Last sync</th></tr></thead><tbody>${rows}</tbody></table></div>` : `<p class="note">Nothing needs you here yet. Add a manual account, or run a bank sync.</p>`}
     <section class="section card" style="padding:1rem">
       <h2>Add a manual account</h2>
       <form method="post" action="/accounts" class="inline">
@@ -187,10 +208,11 @@ export function accountPage(input: {
       <td>${esc(tx.date)}</td>
       <td>${esc(tx.payee)}${tx.memo ? `<div class="quiet">${esc(tx.memo)}</div>` : ""}</td>
       <td><span class="pill ${esc(tx.status)}">${esc(tx.status)}</span></td>
-      <td class="money ${tx.amountCents > 0 ? "in" : ""}">${esc(formatMoney(tx.amountCents))}</td>
+      <td class="num">${moneyCell(tx.amountCents)}</td>
       <td>
         <form method="post" action="/transactions/${esc(tx.id)}/category" class="inline">
-          <select name="category_id">
+          <label class="sr" for="acct-cat-${esc(tx.id)}">Category</label>
+          <select id="acct-cat-${esc(tx.id)}" name="category_id">
             <option value="">Ready to Assign</option>
             ${input.categories.map((cat) => `<option value="${esc(cat.id)}" ${cat.id === tx.categoryId ? "selected" : ""}>${esc(cat.name)}</option>`).join("")}
           </select>
@@ -270,7 +292,7 @@ export function billsPage(input: {
   }[];
   accounts: { id: string; label: string }[];
   categories: { id: string; name: string }[];
-  alerts: { id: string; body: string }[];
+  alerts: { id: string; kind: string; body: string; created_at: string }[];
   showDays: number;
   notice: string | null;
   timeZone: string;
@@ -287,24 +309,38 @@ export function billsPage(input: {
       : "";
     return `<section class="section"><h2>${esc(view.label)}</h2><p class="quiet">As of ${esc(formatAsOf(view.asOf, input.timeZone))} · starting ${esc(formatMoney(view.startCents))}</p>${callout}<div class="strip">${days}</div></section>`;
   }).join("");
-  const alerts = input.alerts.map((alert) => `<form method="post" action="/alerts/${esc(alert.id)}/resolve" class="item"><p>${esc(alert.body)}</p><button class="ghost" type="submit">Resolve</button></form>`).join("");
+  const grouped = new Map<string, { kind: string; body: string; count: number; latest: string }>();
+  for (const alert of input.alerts) {
+    const key = `${alert.kind}\n${alert.body}`;
+    const current = grouped.get(key);
+    if (!current) grouped.set(key, { kind: alert.kind, body: alert.body, count: 1, latest: alert.created_at });
+    else {
+      current.count += 1;
+      if (alert.created_at > current.latest) current.latest = alert.created_at;
+    }
+  }
+  const alerts = [...grouped.values()].map((alert) => `<li><form method="post" action="/alerts/resolve" class="inline">
+      <input type="hidden" name="kind" value="${esc(alert.kind)}">
+      <input type="hidden" name="body" value="${esc(alert.body)}">
+      <span>${esc(alert.body)}${alert.count > 1 ? ` · ${alert.count} times` : ""} · ${esc(formatAsOf(alert.latest, input.timeZone))}</span>
+      <button class="ghost tiny" type="submit">Resolve</button>
+    </form></li>`).join("");
   const accountOptions = input.accounts.map((account) => `<option value="${esc(account.id)}">${esc(account.label)}</option>`).join("");
   const categoryOptions = input.categories.map((cat) => `<option value="${esc(cat.id)}">${esc(cat.name)}</option>`).join("");
   const table = input.bills.map((bill) => `<tr>
-      <td>${esc(bill.name)}</td><td>${esc(formatMoney(bill.direction === "income" ? bill.amountCents : -bill.amountCents))}</td>
-      <td>${esc(bill.accountLabel)}</td><td>${esc(bill.schedule)}</td><td>${esc(bill.certainty)}</td><td>${esc(bill.pattern)}</td>
+      <td data-label="Name">${esc(bill.name)}</td><td class="num" data-label="Amount">${moneyCell(bill.direction === "income" ? bill.amountCents : -bill.amountCents)}</td>
+      <td data-label="Account">${esc(bill.accountLabel)}</td><td data-label="Schedule">${esc(bill.schedule)}</td><td data-label="Date">${esc(bill.certainty)}</td><td data-label="Payee">${esc(bill.pattern)}</td>
     </tr>`).join("");
   const body = `${notice(input.notice)}
-    <div class="banner"><p class="eyebrow">Bills and forecast</p><h1 style="margin:0.2rem 0">${input.showDays > 14 ? "The next 45 days" : "The next two weeks"}</h1>
-      <p class="quiet"><a href="/bills?days=45">Show 45 days</a> · <a href="/bills?days=14">Show 14 days</a></p>
+    <div class="banner"><p class="eyebrow">Bills and forecast</p><h1>${input.showDays > 14 ? "The next 45 days" : "The next two weeks"}</h1>
+      <p class="quiet"><a href="/bills?days=14">14 days</a> · <a href="/bills?days=45">45 days</a></p>
     </div>
-    ${alerts}
+    ${alerts ? `<section class="panel section"><h2>Alerts</h2><ul>${alerts}</ul></section>` : ""}
     ${strips || `<p class="note">Nothing needs you. Add a bill and it will show up on the account that pays it.</p>`}
     <h2 class="section">Bills</h2>
-    ${table ? `<table><thead><tr><th>Name</th><th>Amount</th><th>Account</th><th>Schedule</th><th>Date</th><th>Payee</th></tr></thead><tbody>${table}</tbody></table>` : ""}
-    <form method="post" action="/bills" class="card section" style="padding:1rem">
+    ${table ? `<div class="table-wrap"><table class="sheet stack"><thead><tr><th>Name</th><th class="num">Amount</th><th>Account</th><th>Schedule</th><th>Date</th><th>Payee</th></tr></thead><tbody>${table}</tbody></table></div>` : ""}
+    <form method="post" action="/bills" class="bill-form panel section">
       <h2>Add a bill or deposit</h2>
-      <div class="inline">
         <label>Name <input name="name" required></label>
         <label>Amount <input name="amount" inputmode="decimal" required></label>
         <label>Direction <select name="direction"><option value="outflow">Bill</option><option value="income">Income</option></select></label>
@@ -318,41 +354,101 @@ export function billsPage(input: {
         <label>Date <select name="date_certainty"><option value="confirmed">Confirmed</option><option value="about">About</option></select></label>
         <label>Flex days <input name="flex_days" value="2"></label>
         <label>Payee contains <input name="payee_pattern" placeholder="city power"></label>
-        <button type="submit">Add bill</button>
-      </div>
+        <div class="full"><button type="submit">Add bill</button></div>
     </form>`;
   return shell("Bills", "bills", body, input.vapid);
 }
 
-export function reviewPage(input: {
-  items: ReviewItem[];
+export interface TransactionRow {
+  id: string;
+  date: string;
+  payee: string;
+  accountLabel: string;
+  categoryId: string | null;
+  amountCents: number;
+  status: string;
+}
+
+export function transactionsPage(input: {
+  rows: TransactionRow[];
+  accounts: { id: string; label: string }[];
   categories: { id: string; name: string }[];
+  attention: ReviewItem[];
+  accountId: string;
+  needsCategory: boolean;
+  page: number;
+  pageCount: number;
+  total: number;
+  returnQuery: string;
   notice: string | null;
   vapid: string | null;
 }): string {
-  const categoryOptions = input.categories.map((cat) => `<option value="${esc(cat.id)}">${esc(cat.name)}</option>`).join("");
-  const cards = input.items.map((item) => {
-    const categorize = item.kind === "uncategorized" && item.targetId && item.amountCents !== null && item.amountCents < 0
-      ? `<form method="post" action="/transactions/${esc(item.targetId)}/category" class="inline">
-          <input type="hidden" name="next" value="review">
-          <label>Category <select name="category_id" required><option value="">Choose</option>${categoryOptions}</select></label>
-          <button type="submit">Give it a job</button>
-        </form>`
-      : "";
-    return `<article class="item">
+  const categoryOptions = (selected: string | null) =>
+    input.categories.map((cat) => `<option value="${esc(cat.id)}" ${cat.id === selected ? "selected" : ""}>${esc(cat.name)}</option>`).join("");
+  const accountOptions = input.accounts
+    .map((account) => `<option value="${esc(account.id)}" ${account.id === input.accountId ? "selected" : ""}>${esc(account.label)}</option>`)
+    .join("");
+  const query = (page: number) => {
+    const params = new URLSearchParams();
+    if (input.accountId) params.set("account", input.accountId);
+    if (input.needsCategory) params.set("needs", "category");
+    if (page > 1) params.set("page", String(page));
+    const text = params.toString();
+    return text ? `?${text}` : "";
+  };
+  const attention = input.attention.map((item) => `<article class="item">
       <h3>${esc(item.title)}</h3>
       <p>${esc(item.detail)}</p>
-      ${item.amountCents !== null ? `<p class="money">${esc(formatMoney(item.amountCents))}</p>` : ""}
-      ${categorize}
+      ${item.amountCents !== null ? `<p>${moneyCell(item.amountCents)}</p>` : ""}
       <div class="actions">
-        ${item.forms.map((form) => `<form method="post" action="${esc(form.action)}">${Object.entries(form.fields).map(([key, value]) => `<input type="hidden" name="${esc(key)}" value="${esc(value)}">`).join("")}<button type="submit">${esc(form.label)}</button></form>`).join("")}
+        ${item.forms.map((form) => `<form method="post" action="${esc(form.action)}">${Object.entries(form.fields).map(([key, value]) => `<input type="hidden" name="${esc(key)}" value="${esc(value)}">`).join("")}<button class="ghost tiny" type="submit">${esc(form.label)}</button></form>`).join("")}
       </div>
-    </article>`;
-  }).join("");
+    </article>`).join("");
+  const rows = input.rows.map((tx) => `<tr>
+      <td data-label="Date">${esc(tx.date)}</td>
+      <td data-label="Payee">${esc(tx.payee || "No payee")}</td>
+      <td data-label="Account">${esc(tx.accountLabel)}</td>
+      <td data-label="Category">
+        <form method="post" action="/transactions/${esc(tx.id)}/category" class="cat-form">
+          <input type="hidden" name="next" value="transactions">
+          <input type="hidden" name="return" value="${esc(input.returnQuery)}">
+          <label class="sr" for="category-${esc(tx.id)}">Category</label>
+          <select id="category-${esc(tx.id)}" name="category_id">
+            <option value="">None</option>
+            ${categoryOptions(tx.categoryId)}
+          </select>
+          <button class="tiny" type="submit">Save</button>
+        </form>
+      </td>
+      <td data-label="Status">${tx.status === "pending" ? `<span class="pill pending">Pending</span>` : esc(tx.status)}</td>
+      <td class="num" data-label="Amount">${moneyCell(tx.amountCents)}</td>
+    </tr>`).join("");
   const body = `${notice(input.notice)}
-    <h1>Review</h1>
-    ${cards || `<p class="note">Nothing needs you.</p>`}`;
-  return shell("Review", "review", body, input.vapid);
+    <h1>Transactions</h1>
+    <details class="attention panel"${input.attention.length ? " open" : ""}>
+      <summary>Needs attention <span class="count">${input.attention.length}</span></summary>
+      ${attention || `<p class="quiet">Nothing else is waiting.</p>`}
+    </details>
+    <form method="get" action="/transactions" class="filters">
+      <label>Account
+        <select name="account">
+          <option value="">All</option>
+          ${accountOptions}
+        </select>
+      </label>
+      <label class="check"><input type="checkbox" name="needs" value="category" ${input.needsCategory ? "checked" : ""}> Needs a category</label>
+      <button class="ghost" type="submit">Filter</button>
+    </form>
+    <p class="quiet">${input.total} ${input.total === 1 ? "transaction" : "transactions"}</p>
+    ${rows
+      ? `<div class="table-wrap"><table class="sheet stack"><thead><tr><th>Date</th><th>Payee</th><th>Account</th><th>Category</th><th>Status</th><th class="num">Amount</th></tr></thead><tbody>${rows}</tbody></table></div>`
+      : `<p class="note">No transactions match.</p>`}
+    <nav class="pager" aria-label="Pages">
+      ${input.page > 1 ? `<a href="/transactions${esc(query(input.page - 1))}">Previous</a>` : ""}
+      <span>Page ${input.page} of ${input.pageCount}</span>
+      ${input.page < input.pageCount ? `<a href="/transactions${esc(query(input.page + 1))}">Next</a>` : ""}
+    </nav>`;
+  return shell("Transactions", "transactions", body, input.vapid);
 }
 
 export function settingsPage(input: {
@@ -373,7 +469,7 @@ export function settingsPage(input: {
   notice: string | null;
   vapid: string | null;
 }): string {
-  const runs = input.runs.map((run) => `<tr><td>${esc(run.started)}</td><td>${run.ok ? "ok" : esc(run.code || "error")}</td><td>${run.seen}</td><td>${run.created}</td><td>${run.counted ? "yes" : ""}</td></tr>`).join("");
+  const runs = input.runs.map((run) => `<tr><td>${esc(formatAsOf(run.started, input.timezone))}</td><td>${run.ok ? "ok" : esc(run.code || "error")}</td><td>${run.seen}</td><td>${run.created}</td><td>${run.counted ? "yes" : ""}</td></tr>`).join("");
   const tokens = input.tokens.map((token) => `<tr><td>${esc(token.name)}</td><td>${esc(token.role)}</td><td>${esc(token.created)}</td><td>${esc(token.lastUsed)}</td>
       <td><form method="post" action="/tokens/${esc(token.id)}/delete"><button class="ghost" type="submit">Remove</button></form></td></tr>`).join("");
   const devices = input.devices.map((device) => `<li>${esc(device.label || "This device")} · ${esc(device.created)}
@@ -381,19 +477,44 @@ export function settingsPage(input: {
   const body = `${notice(input.notice)}
     ${input.freshToken ? `<p class="note">Copy this token now. Penny will not show it again.<br><strong>${esc(input.freshToken)}</strong></p>` : ""}
     <h1>Settings</h1>
-    <form method="post" action="/settings" class="card" style="padding:1rem">
-      <div class="inline">
-        <label>Cushion <input name="cushion" inputmode="decimal" value="${esc(input.cushion)}"></label>
-        <label>Match window, days <input name="match_window_days" value="${input.matchWindow}"></label>
-        <label>About-date flex <input name="flex_days" value="${input.flexDays}"></label>
-        <label>Alert hour <input name="alert_hour" value="${input.alertHour}"></label>
-        <label>Reminder hour <input name="reminder_hour" value="${input.reminderHour}"></label>
-        <label>Quiet hour <input name="quiet_hour" value="${input.quietHour}"></label>
-        <label>Timezone <input name="timezone" value="${esc(input.timezone)}"></label>
-        <label>Sync on <input type="checkbox" name="sync_enabled" ${input.syncEnabled ? "checked" : ""}></label>
-        <button type="submit">Save</button>
+    <form method="post" action="/settings" class="settings panel">
+      <div class="field">
+        <label for="cushion">Cushion</label>
+        <input id="cushion" name="cushion" inputmode="decimal" value="${esc(input.cushion)}">
+        <p class="help">Extra cash to keep in an account before Penny calls it short.</p>
       </div>
-      <p class="quiet">Hours are 0 to 23 in the timezone above, such as America/New_York. Penny checks once an hour, at about 17 minutes past, so a 16 alert hour sends around 4:17 PM.</p>
+      <div class="field">
+        <label for="match_window_days">Match window, days</label>
+        <input id="match_window_days" name="match_window_days" value="${input.matchWindow}">
+        <p class="help">How many days apart a bank line and a manual entry can be and still match.</p>
+      </div>
+      <div class="field">
+        <label for="flex_days">About-date flex</label>
+        <input id="flex_days" name="flex_days" value="${input.flexDays}">
+        <p class="help">How many days an "about" bill can move and still count as on time. 0 to 10.</p>
+      </div>
+      <div class="field">
+        <label for="alert_hour">Alert hour</label>
+        <input id="alert_hour" name="alert_hour" value="${input.alertHour}">
+        <p class="help">Local hour for the afternoon shortfall alert. 0 to 23.</p>
+      </div>
+      <div class="field">
+        <label for="reminder_hour">Reminder hour</label>
+        <input id="reminder_hour" name="reminder_hour" value="${input.reminderHour}">
+        <p class="help">Local hour for the morning reminder. 0 to 23.</p>
+      </div>
+      <div class="field">
+        <label for="quiet_hour">Quiet hour</label>
+        <input id="quiet_hour" name="quiet_hour" value="${input.quietHour}">
+        <p class="help">Local hour when Penny skips the bank pull. 0 to 23.</p>
+      </div>
+      <div class="field">
+        <label for="timezone">Timezone</label>
+        <input id="timezone" name="timezone" value="${esc(input.timezone)}">
+        <p class="help">A zone name such as America/New_York. Penny checks once an hour, about 17 minutes past.</p>
+      </div>
+      <label class="check" for="sync_enabled"><input id="sync_enabled" type="checkbox" name="sync_enabled" ${input.syncEnabled ? "checked" : ""}> Sync on</label>
+      <div class="field"><button type="submit">Save</button></div>
     </form>
     <section class="section">
       <h2>Bank pulls</h2>
@@ -418,7 +539,7 @@ export function settingsPage(input: {
       ${tokens ? `<table><thead><tr><th>Name</th><th>Role</th><th>Created</th><th>Last used</th><th></th></tr></thead><tbody>${tokens}</tbody></table>` : ""}
     </section>
     <section class="section">
-      <p><a class="button" href="/api/export">Download backup</a></p>
+      <form method="get" action="/api/export"><button type="submit">Download backup</button></form>
     </section>`;
   return shell("Settings", "settings", body, input.vapid);
 }

@@ -50,7 +50,7 @@ describe("HTML escaping of names from the bank and from you", () => {
       "/": [CATEGORY, GROUP],
       "/accounts": [ACCOUNT],
       "/accounts/acct": [ACCOUNT, PAYEE, MEMO, CATEGORY],
-      "/review": [PAYEE, ACCOUNT, CATEGORY],
+      "/transactions": [PAYEE, ACCOUNT, CATEGORY],
       "/bills": [BILL, ACCOUNT, CATEGORY],
       "/settings": [TOKEN, DEVICE],
     };

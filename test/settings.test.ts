@@ -73,7 +73,7 @@ describe("loadSettings falls back when a stored value is bad", () => {
     const db = freshDb();
     db.run("UPDATE settings SET value = 'Central' WHERE key = 'timezone'");
     const env = envFor(db);
-    for (const path of ["/", "/settings", "/bills", "/accounts", "/review", "/api/settings", "/api/budget"]) {
+    for (const path of ["/", "/settings", "/bills", "/accounts", "/transactions", "/api/settings", "/api/budget"]) {
       const response = await worker.fetch(new Request(`https://penny.example.test${path}`), env);
       expect(response.status, path).toBe(200);
     }

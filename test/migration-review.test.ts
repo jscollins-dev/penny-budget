@@ -36,7 +36,7 @@ describe("rows an upgrade removed show in Review", () => {
     // The kept link still holds `out`, so linking again is not offered.
     expect(items[0].forms.map((form) => form.label)).toEqual(["Noted"]);
 
-    const page = await (await import("../src/index")).default.fetch(new Request(`${HOST}/review`), envFor(db));
+    const page = await (await import("../src/index")).default.fetch(new Request(`${HOST}/transactions`), envFor(db));
     expect(await page.text()).toContain("An upgrade removed a transfer link");
 
     const response = await formPost(envFor(db), "/review/dismiss", items[0].forms[0].fields);

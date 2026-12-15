@@ -127,7 +127,7 @@ describe("link routes", () => {
     addTx(db, "a", "checking", 5_000);
     addTx(db, "b", "savings", 5_000);
     const response = await formPost(envFor(db), "/review/link", { outflow_id: "a", inflow_id: "b" });
-    expect(response.headers.get("location")).toBe("/review?error=bad_pair");
+    expect(response.headers.get("location")).toBe("/transactions?error=bad_pair");
   });
 });
 

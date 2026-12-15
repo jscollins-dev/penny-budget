@@ -15,6 +15,7 @@ export const GET_ROUTES = [
   "/bills",
   "/bills?days=45",
   "/review",
+  "/transactions",
   "/settings",
   "/api/health",
   "/api/budget",

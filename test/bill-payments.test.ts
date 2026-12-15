@@ -129,7 +129,7 @@ describe("paid matching against D1", () => {
     expect(item?.title).toBe("Did this pay City Power?");
     expect(item?.forms[0]).toEqual({ action: "/review/bill-paid", label: "Mark City Power paid", fields: { occurrence_id: "occ", transaction_id: "pay" } });
     const response = await formPost(envFor(db), "/review/bill-paid", item!.forms[0].fields);
-    expect(response.headers.get("location")).toBe("/review");
+    expect(response.headers.get("location")).toBe("/transactions");
     expect(db.rows("SELECT status, transaction_id FROM bill_occurrences")).toEqual([{ status: "paid", transaction_id: "pay" }]);
     expect((await reviewItems(db, today())).some((row) => row.kind === "bill_payment")).toBe(false);
     expect(await api(envFor(db), "POST", "/api/review/bill-paid", item!.forms[0].fields)).toEqual({ status: 400, body: { error: "not_found" } });

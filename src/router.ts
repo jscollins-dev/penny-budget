@@ -3,9 +3,9 @@ import { parseMoney, requireCents } from "./domain/cents";
 import { isCalendarMonth } from "./domain/dates";
 import { all, exec, first } from "./db";
 import type { AppEnv } from "./env";
-import { ERROR_TEXT, accountPage, accountsPage, billsPage, budgetPage, reviewPage, settingsPage, moneyInputValue } from "./html";
+import { ERROR_TEXT, accountPage, accountsPage, billsPage, budgetPage, settingsPage, transactionsPage, moneyInputValue } from "./html";
 import { rebuildForecast, runSimpleFinSync, sendTestAlert } from "./jobs";
-import { balances, computeBudget, projections, requestsSince, reviewItems, todayIn, type AccountRow } from "./read";
+import { balances, computeBudget, needsAttention, projections, requestsSince, reviewItems, todayIn, type AccountRow } from "./read";
 import { loadSettings, saveSettings } from "./settings";
 import {
   adjustBalance,
@@ -29,6 +29,7 @@ import {
   matchStaged,
   moveMoney,
   resolveAlert,
+  resolveAlertGroup,
   saveSubscription,
   setAssignment,
   skipOccurrence,
@@ -114,6 +115,72 @@ async function asset(request: Request, env: AppEnv, pathname: string): Promise<R
   return new Response(response.body, { status: response.status, headers });
 }
 
+const TX_PAGE = 50;
+
+function transactionListPath(raw: string | null): string {
+  const params = new URLSearchParams();
+  const source = new URLSearchParams((raw ?? "").replace(/^\?/, ""));
+  const account = source.get("account") ?? "";
+  if (/^[A-Za-z0-9_-]{1,80}$/.test(account)) params.set("account", account);
+  if (source.get("needs") === "category") params.set("needs", "category");
+  const page = Number.parseInt(source.get("page") ?? "", 10);
+  if (page > 1 && page < 10_000) params.set("page", String(page));
+  const text = params.toString();
+  return text ? `/transactions?${text}` : "/transactions";
+}
+
+async function renderTransactions(env: AppEnv, url: URL, today: string, note: string | null, vapid: string | null) {
+  const accounts = await all<{ id: string; label: string }>(env.DB, "SELECT id, label FROM accounts WHERE hidden = 0 ORDER BY name");
+  const requested = url.searchParams.get("account") ?? "";
+  const accountId = accounts.some((account) => account.id === requested) ? requested : "";
+  const needsCategory = url.searchParams.get("needs") === "category";
+  const requestedPage = Number.parseInt(url.searchParams.get("page") ?? "1", 10);
+  const where = `FROM transactions t JOIN accounts a ON a.id = t.account_id
+    WHERE t.status != 'merged'
+      AND (? = '' OR t.account_id = ?)
+      AND (? = 0 OR (
+        t.category_id IS NULL AND a.kind = 'on_budget' AND a.hidden = 0
+        AND t.source IN ('bank', 'manual') AND t.status IN ('pending', 'posted')
+        AND NOT EXISTS (SELECT 1 FROM transfers x WHERE x.outflow_id = t.id OR x.inflow_id = t.id)
+      ))`;
+  const binds = [accountId, accountId, needsCategory ? 1 : 0] as const;
+  const counted = await first<{ n: number }>(env.DB, `SELECT COUNT(*) AS n ${where}`, ...binds);
+  const total = Number(counted?.n ?? 0);
+  const pageCount = Math.max(1, Math.ceil(total / TX_PAGE));
+  const page = Math.min(pageCount, Math.max(1, Number.isFinite(requestedPage) ? requestedPage : 1));
+  const rows = await all<{
+    id: string; date: string; payee: string; accountLabel: string; categoryId: string | null; amountCents: number; status: string;
+  }>(
+    env.DB,
+    `SELECT t.id, t.posted_on AS date, t.payee, a.label AS accountLabel, t.category_id AS categoryId, t.amount_cents AS amountCents, t.status ${where}
+     ORDER BY t.posted_on DESC, t.created_at DESC LIMIT ? OFFSET ?`,
+    ...binds,
+    TX_PAGE,
+    (page - 1) * TX_PAGE,
+  );
+  const categories = await all<{ id: string; name: string }>(env.DB, "SELECT id, name FROM categories WHERE hidden = 0 ORDER BY name");
+  const attention = needsAttention(await reviewItems(env.DB, today));
+  const params = new URLSearchParams();
+  if (accountId) params.set("account", accountId);
+  if (needsCategory) params.set("needs", "category");
+  if (page > 1) params.set("page", String(page));
+  const text = params.toString();
+  return transactionsPage({
+    rows,
+    accounts,
+    categories,
+    attention,
+    accountId,
+    needsCategory,
+    page,
+    pageCount,
+    total,
+    returnQuery: text ? `?${text}` : "",
+    notice: note,
+    vapid,
+  });
+}
+
 async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Promise<Response> {
   const settings = await loadSettings(env.DB);
   const today = todayIn(settings.timezone);
@@ -125,10 +192,10 @@ async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Pro
     const month = url.searchParams.get("month") || today.slice(0, 7);
     if (!isCalendarMonth(month)) return redirect("/?error=bad_date");
     const budget = await computeBudget(env.DB, month, today);
-    const waiting = (await reviewItems(env.DB, today)).length > 0;
+    const attentionCount = needsAttention(await reviewItems(env.DB, today)).length;
     return html(budgetPage({
       budget,
-      waiting,
+      attentionCount,
       notice: note,
       fromId: url.searchParams.get("from") ?? "",
       toId: url.searchParams.get("to") ?? "",
@@ -257,8 +324,12 @@ async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Pro
     const id = decodeURIComponent(categoryPost[1]);
     const tx = await first<{ account_id: string }>(env.DB, "SELECT account_id FROM transactions WHERE id = ?", id);
     const result = await categorize(env.DB, actor.id, id, form.get("category_id") || null);
-    const back = form.get("next") === "review" ? "/review" : `/accounts/${tx?.account_id ?? ""}`;
-    return redirect(`${back}${result.ok ? "" : "?error=not_found"}`);
+    const next = form.get("next");
+    const back = next === "review" || next === "transactions"
+      ? transactionListPath(form.get("return"))
+      : `/accounts/${tx?.account_id ?? ""}`;
+    const joiner = back.includes("?") ? "&" : "?";
+    return redirect(`${back}${result.ok ? "" : `${joiner}error=not_found`}`);
   }
   const editPost = path.match(/^\/transactions\/([^/]+)\/edit$/);
   if (request.method === "POST" && editPost) {
@@ -312,9 +383,9 @@ async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Pro
     const bills = await billRows(env.DB);
     const accounts = await all<{ id: string; label: string }>(env.DB, "SELECT id, label FROM accounts WHERE hidden = 0 ORDER BY name");
     const categories = await all<{ id: string; name: string }>(env.DB, "SELECT id, name FROM categories WHERE hidden = 0 ORDER BY name");
-    const alerts = await all<{ id: string; body: string }>(
+    const alerts = await all<{ id: string; kind: string; body: string; created_at: string }>(
       env.DB,
-      "SELECT id, body FROM alerts WHERE resolved_at IS NULL ORDER BY created_at DESC LIMIT 5",
+      "SELECT id, kind, body, created_at FROM alerts WHERE resolved_at IS NULL ORDER BY created_at DESC",
     );
     return html(billsPage({
       views: views.map((view) => ({ ...view, days: view.days.slice(0, showDays) })),
@@ -345,51 +416,51 @@ async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Pro
     const result = await skipOccurrence(env.DB, actor.id, decodeURIComponent(skip[1]));
     return redirect(result.ok ? "/bills" : "/bills?error=not_found");
   }
-  if (request.method === "GET" && path === "/review") {
-    const categories = await all<{ id: string; name: string }>(env.DB, "SELECT id, name FROM categories WHERE hidden = 0 ORDER BY name");
-    return html(reviewPage({ items: await reviewItems(env.DB, today), categories, notice: note, vapid }));
+  if (request.method === "GET" && path === "/review") return redirect(`/transactions${url.search}`);
+  if (request.method === "GET" && path === "/transactions") {
+    return html(await renderTransactions(env, url, today, note, vapid));
   }
   if (request.method === "POST" && path === "/review/match") {
     const denied = mustWrite(actor);
     if (denied) return denied;
     const form = await fields(request);
     const result = await matchStaged(env.DB, actor.id, form.get("manual_id") ?? "", form.get("simplefin_id") ?? "");
-    return redirect(result.ok ? "/review" : `/review?error=${result.error}`);
+    return redirect(result.ok ? "/transactions" : `/transactions?error=${result.error}`);
   }
   if (request.method === "POST" && path === "/review/keep") {
     const denied = mustWrite(actor);
     if (denied) return denied;
     const form = await fields(request);
     const result = await keepBoth(env.DB, actor.id, form.get("manual_id") ?? "", form.get("simplefin_id") ?? "");
-    return redirect(result.ok ? "/review" : `/review?error=${result.error}`);
+    return redirect(result.ok ? "/transactions" : `/transactions?error=${result.error}`);
   }
   if (request.method === "POST" && path === "/review/account") {
     const denied = mustWrite(actor);
     if (denied) return denied;
     const form = await fields(request);
     const result = await decideNewAccount(env.DB, actor.id, form.get("account_id") ?? "", form.get("kind") ?? "");
-    return redirect(result.ok ? "/review" : `/review?error=${result.error}`);
+    return redirect(result.ok ? "/transactions" : `/transactions?error=${result.error}`);
   }
   if (request.method === "POST" && path === "/review/link") {
     const denied = mustWrite(actor);
     if (denied) return denied;
     const form = await fields(request);
     const result = await linkTransfer(env.DB, actor.id, form.get("outflow_id") ?? "", form.get("inflow_id") ?? "", form.get("category_id") || null);
-    return redirect(result.ok ? "/review" : `/review?error=${result.error}`);
+    return redirect(result.ok ? "/transactions" : `/transactions?error=${result.error}`);
   }
   if (request.method === "POST" && path === "/review/bill-paid") {
     const denied = mustWrite(actor);
     if (denied) return denied;
     const form = await fields(request);
     const result = await markBillPaid(env.DB, actor.id, form.get("occurrence_id") ?? "", form.get("transaction_id") ?? "", today);
-    return redirect(result.ok ? "/review" : `/review?error=${result.error}`);
+    return redirect(result.ok ? "/transactions" : `/transactions?error=${result.error}`);
   }
   if (request.method === "POST" && path === "/review/dismiss") {
     const denied = mustWrite(actor);
     if (denied) return denied;
     const form = await fields(request);
     await dismissReview(env.DB, actor.id, form.get("kind") ?? "", form.get("target_id") ?? "");
-    return redirect("/review");
+    return redirect("/transactions");
   }
   if (request.method === "GET" && path === "/settings") {
     return html(await renderSettings(env, settings, note, vapid, null));
@@ -450,6 +521,13 @@ async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Pro
     await sendTestAlert(env);
     return redirect("/settings");
   }
+  if (request.method === "POST" && path === "/alerts/resolve") {
+    const denied = mustWrite(actor);
+    if (denied) return denied;
+    const form = await fields(request);
+    await resolveAlertGroup(env.DB, actor.id, form.get("kind") ?? "", form.get("body") ?? "");
+    return redirect("/bills");
+  }
   const resolve = path.match(/^\/alerts\/([^/]+)\/resolve$/);
   if (request.method === "POST" && resolve) {
     const denied = mustWrite(actor);
@@ -459,7 +537,7 @@ async function pages(request: Request, env: AppEnv, actor: Actor, url: URL): Pro
   }
   return html(budgetPage({
     budget: await computeBudget(env.DB, today.slice(0, 7), today),
-    waiting: false,
+    attentionCount: 0,
     notice: "That page is not here.",
     fromId: "",
     toId: "",
@@ -823,7 +901,7 @@ async function renderAccount(env: AppEnv, id: string, note: string | null, timeZ
   const settings = await loadSettings(env.DB);
   const info = await balances(env.DB, settings);
   const account = info.accounts.find((row) => row.id === id);
-  if (!account) return budgetPage({ budget: await computeBudget(env.DB, todayIn(settings.timezone).slice(0, 7), todayIn(settings.timezone)), waiting: false, notice: "That account is not here.", fromId: "", toId: "", timeZone, vapid });
+  if (!account) return budgetPage({ budget: await computeBudget(env.DB, todayIn(settings.timezone).slice(0, 7), todayIn(settings.timezone)), attentionCount: 0, notice: "That account is not here.", fromId: "", toId: "", timeZone, vapid });
   const transactions = await all<{ id: string; posted_on: string; payee: string; memo: string; amount_cents: number; status: string; category_id: string | null; source: string }>(
     env.DB,
     "SELECT id, posted_on, payee, memo, amount_cents, status, category_id, source FROM transactions WHERE account_id = ? AND status != 'merged' ORDER BY posted_on DESC, created_at DESC LIMIT 200",

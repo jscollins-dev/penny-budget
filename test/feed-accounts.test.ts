@@ -97,7 +97,7 @@ describe("credit-card feeds", () => {
       envFor(db),
     );
     expect(response.status).toBe(303);
-    expect(response.headers.get("location")).toBe("/review");
+    expect(response.headers.get("location")).toBe("/transactions");
     expect(db.rows("SELECT kind, hidden, needs_review FROM accounts WHERE id = ?", id)).toEqual([{ kind: "tracking", hidden: 0, needs_review: 0 }]);
     expect(await decideNewAccount(db, "tester", id, "on_budget")).toEqual({ ok: false, error: "not_found" });
     expect(await decideNewAccount(db, "tester", id, "credit")).toEqual({ ok: false, error: "bad_kind" });

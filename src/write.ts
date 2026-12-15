@@ -798,6 +798,18 @@ export async function resolveAlert(db: D1Database, actor: string, id: string): P
   return { ok: true };
 }
 
+/** Clears every open copy of the same alert, so a repeated bank-pull warning resolves as one row. */
+export async function resolveAlertGroup(db: D1Database, actor: string, kind: string, body: string): Promise<Op> {
+  const open = await all<{ id: string }>(db, "SELECT id FROM alerts WHERE resolved_at IS NULL AND kind = ? AND body = ?", kind, body);
+  if (!open.length) return { ok: false, error: "not_found" };
+  const stamp = nowIso();
+  await runBatch(db, [
+    stmt(db, "UPDATE alerts SET resolved_at = ? WHERE resolved_at IS NULL AND kind = ? AND body = ?", stamp, kind, body),
+    auditStmt(db, actor, "resolve", "alert", open[0].id, null, { count: open.length, kind }),
+  ]);
+  return { ok: true };
+}
+
 export async function saveSubscription(
   db: D1Database,
   actor: string,
